@@ -1,6 +1,6 @@
 # bpdf vs zpdf benchmark
 
-PDF: Baseten's *Inference Engineering* guide: `C:\Users\rhais\Downloads\Inference Engineering.pdf` (259 pages, 23.03 MB)
+PDF: Baseten's *Inference Engineering* guide: `Inference Engineering.pdf` (259 pages, 23.03 MB)
 Method: 2 warm-up runs (not counted), then 3 timed runs with `[System.Diagnostics.Stopwatch]` around `zpdf.exe extract -o out.txt <pdf>` and `bpdf.exe <pdf> -o out.txt`. Median of the 3 runs shown.
 
 ## Run A
@@ -20,4 +20,4 @@ bpdf **3.90x faster**.
 bpdf **3.33x faster**.
 
 Output: zpdf 332,845 bytes; bpdf 232,270 bytes (text-layer, no OCR).
-Reproduce: `powershell -ExecutionPolicy Bypass -File bench.ps1 -Pdf "C:\Users\rhais\Downloads\Inference Engineering.pdf"`
+Reproduce: `powershell -ExecutionPolicy Bypass -File bench.ps1 -Pdf "<path to Inference Engineering.pdf>"`

@@ -1,4 +1,4 @@
-# bpdf-zpdf
+# bpdf
 
 A PDF text extractor written completely in **BuildLang 2.11.2** (`bpdf.bld`), built as a small Windows exe with `buildc.exe`.
 
@@ -12,7 +12,7 @@ build.bat
 ```
 or
 ```
-C:\Users\rhais\Documents\buildlang-v2.11.2-x86_64-pc-windows-msvc\buildc.exe bpdf.bld -O 3 -o bpdf.exe
+buildc bpdf.bld -O 3 -o bpdf.exe
 ```
 
 ## Run
