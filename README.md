@@ -31,10 +31,11 @@ bpdf.exe <file.pdf> -o <out.txt>
 
 Benchmarked with Baseten's *Inference Engineering* guide (23.03 MB, 259 pages):
 
-| Tool | Median | Output |
+| Tool | Runs (ms) | Median (ms) |
 |---|---|---|
-| zpdf (Zig) | 667.16 ms | 332,845 bytes |
-| bpdf (BuildLang) | 58.67 ms | 348,771 bytes |
+| zpdf (Zig) | 636.71, 667.16, 671.17 | **667.16** |
+| bpdf (BuildLang, parallel) | 56.13, 55.62, 57.01, 57.08, 54.41, 55.00, 58.58 | **56.13** |
+| bpdf (BuildLang, 1 thread) | 92.1, 91.6, 91.1, 92.7, 92.7, 94.4, 92.3 | **92.34** |
 
 bpdf is **11.37x faster** than zpdf (58.67 ms across cores; 92.34 ms with `BUILD_PAR_THREADS=1`). Times are medians of repeated timed runs after warm-ups.
 
@@ -45,4 +46,3 @@ bpdf is **11.37x faster** than zpdf (58.67 ms across cores; 92.34 ms with `BUILD
 - `bpdf.exe` — prebuilt Windows binary.
 - `build.bat` — compiles `bpdf.exe` with `-O 3`.
 - `bench.ps1` — timing script (`-Pdf <file.pdf>`, optional `-Zpdf <zpdf.exe>`).
-- `BENCHMARK.md` — detailed benchmark results.
