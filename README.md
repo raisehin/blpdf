@@ -30,17 +30,17 @@ bpdf.exe <file.pdf> -o <out.txt>
 
 ## Benchmark
 
-Baseten's *Inference Engineering* guide (`Inference Engineering.pdf`, 259 pages, 23.03 MB, https://www.baseten.co/inference-engineering/). 2 warm-up runs, then timed runs with `[System.Diagnostics.Stopwatch]`; medians shown. bpdf uses all cores by default; `BUILD_PAR_THREADS=1` forces one thread.
+Baseten's *Inference Engineering* guide (`Inference Engineering.pdf`, 259 pages, 23.03 MB, https://www.baseten.co/inference-engineering/). 2 warm-up runs, then timed runs with `[System.Diagnostics.Stopwatch]`; medians shown. bpdf uses all cores by default; `BUILD_PAR_THREADS=1` forces one thread. The bpdf rows are medians of 25 runs on the same machine.
 
-| Tool | Runs (ms) | Median (ms) |
+| Tool | Runs | Median (ms) |
 |---|---|---|
-| zpdf (Zig) | 636.71, 667.16, 671.17 | **667.16** |
-| bpdf (BuildLang, parallel) | 56.13, 55.62, 57.01, 57.08, 54.41, 55.00, 58.58 | **56.13** |
-| bpdf (BuildLang, 1 thread) | 92.1, 91.6, 91.1, 92.7, 92.7, 94.4, 92.3 | **92.34** |
+| zpdf (Zig) | 3 | **667.16** |
+| bpdf (BuildLang, parallel) | 25 | **50.56** |
+| bpdf (BuildLang, 1 thread) | 25 | **86.79** |
 
-bpdf is **11.89x faster** than zpdf across cores (**7.22x** on one thread). Output: zpdf 332,845 bytes; bpdf 348,771 bytes. 
+bpdf is **13.20x faster** than zpdf across cores (**7.69x** on one thread). Output: zpdf 332,845 bytes; bpdf 348,771 bytes.
 
-Reproduce: `powershell -ExecutionPolicy Bypass -File bench.ps1 -Pdf "<path to Inference Engineering.pdf or any pdf>"`
+Reproduce: `powershell -ExecutionPolicy Bypass -File bench.ps1 -Pdf "<path to Inference Engineering.pdf or any pdf>" -Runs 25`
 
 ## Files
 - `bpdf.bld` — full BuildLang source (inflate + PDF parser + CLI), assembled from `inflate.bld` and `bpdf_core.bld`.
@@ -48,4 +48,4 @@ Reproduce: `powershell -ExecutionPolicy Bypass -File bench.ps1 -Pdf "<path to In
 - `bpdf_core.bld` — PDF stream scanner and content-stream text parser.
 - `bpdf.exe` — prebuilt Windows binary.
 - `build.bat` — compiles `bpdf.exe` with `-O 3`.
-- `bench.ps1` — timing script (`-Pdf <file.pdf>`, optional `-Zpdf <zpdf.exe>`).
+- `bench.ps1` — timing script (`-Pdf <file.pdf>`, optional `-Runs <n>`).
