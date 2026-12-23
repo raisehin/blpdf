@@ -3,7 +3,8 @@
 
 struct BitReader<'a> {
     data: &'a Vec<u8>,
-    pos: i32,
+    pos: i64,
+    limit: i64,
     bitbuf: i32,
     bitcnt: i32,
 }
@@ -12,7 +13,7 @@ impl<'a> BitReader<'a> {
     fn fill(&mut self, n: i32) {
         // n <= 16, so bitcnt before adding a byte is <= 15;
         // (data byte) << bitcnt stays well within i32 range.
-        while self.bitcnt < n && self.pos >= 0 && (self.pos as usize) < self.data.len() {
+        while self.bitcnt < n && self.pos >= 0 && self.pos < self.limit {
             let b: i32 = self.data[self.pos as usize] as i32;
             self.bitbuf = self.bitbuf | (b << self.bitcnt);
             self.pos += 1;
@@ -21,7 +22,7 @@ impl<'a> BitReader<'a> {
     }
 
     fn has_bits(&mut self, n: i32) -> bool {
-        return self.bitcnt >= n || (self.pos >= 0 && (self.pos as usize) < self.data.len());
+        return self.bitcnt >= n || (self.pos >= 0 && self.pos < self.limit);
     }
 
     fn get_bits(&mut self, n: i32) -> i32 {
@@ -29,6 +30,13 @@ impl<'a> BitReader<'a> {
             return 0;
         }
         self.fill(n);
+        if self.bitcnt < n {
+            // EOF: no more bytes to refill. Drop the partial buffer so
+            // has_bits() fails closed instead of letting bitcnt go negative.
+            self.bitcnt = 0;
+            self.bitbuf = 0;
+            return 0;
+        }
         let mask: i32 = (1 << n) - 1;
         let v: i32 = self.bitbuf & mask;
         self.bitbuf = self.bitbuf >> n;
@@ -336,7 +344,7 @@ fn inflate_huffman_block(br: &mut BitReader, lit: &Huff, dist: &Huff, out: &mut 
                 k += 1;
             }
         }
-        if guard > 200000000 {
+        if guard > 200000000 || out.len() > 268435456 {
             return -1;
         }
     }
@@ -458,21 +466,22 @@ fn inflate_dynamic_block(br: &mut BitReader, out: &mut Vec<u8>) -> i32 {
     return inflate_huffman_block(br, &lit, &dist, out);
 }
 
-fn inflate_zlib(data: &Vec<u8>, start: usize) -> Vec<u8> {
+fn inflate_zlib(data: &Vec<u8>, start: usize, end: usize) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(8192);
-    if start + 2 > data.len() {
+    let stop = if end < data.len() { end } else { data.len() };
+    if start + 2 > stop {
         return out;
     }
     // Skip 2-byte zlib header (CMF, FLG). Handle optional preset dictionary (FDICT).
     let mut pos: usize = start + 2;
     let flg: i32 = data[start + 1] as i32;
     if (flg & 32) != 0 {
-        if start + 6 > data.len() {
+        if start + 6 > stop {
             return out;
         }
         pos = start + 6;
     }
-    let mut br = BitReader { data: data, pos: pos as i32, bitbuf: 0, bitcnt: 0 };
+    let mut br = BitReader { data: data, pos: pos as i64, limit: stop as i64, bitbuf: 0, bitcnt: 0 };
 
     let mut last: i32 = 0;
     let mut err: i32 = 0;
@@ -490,7 +499,7 @@ fn inflate_zlib(data: &Vec<u8>, start: usize) -> Vec<u8> {
             }
             let len: i32 = br.get_bits(16);
             let nlen: i32 = br.get_bits(16);
-            if (len ^ nlen) != 65535 {
+            if (len ^ nlen) != 65535 || out.len() + (len as usize) > 268435456 {
                 err = 1;
                 break;
             }
@@ -514,10 +523,13 @@ fn inflate_zlib(data: &Vec<u8>, start: usize) -> Vec<u8> {
             err = 1;
         }
     }
+    if err != 0 || last != 1 {
+        return Vec::new();
+    }
     return out;
 }
 
-fn adler32(data: &Vec<u8>) -> i32 {
+fn adler32(data: &Vec<u8>) -> i64 {
     let mut a: i32 = 1;
     let mut b: i32 = 0;
     let mut i: usize = 0;
@@ -532,7 +544,7 @@ fn adler32(data: &Vec<u8>) -> i32 {
         }
         i += 1;
     }
-    return (b << 16) | a;
+    return ((b as i64) << 16) | (a as i64);
 }
 
 fn main() ~ Console + FileSystem + Environment {
@@ -556,7 +568,7 @@ fn main() ~ Console + FileSystem + Environment {
     if ac > 1 {
         z = read_file_bytes(args_get(1));
     }
-    let out: Vec<u8> = inflate_zlib(&z, 0);
+    let out: Vec<u8> = inflate_zlib(&z, 0, z.len());
     println!("inflated_len={}", out.len());
     println!("adler32={}", adler32(&out));
 
