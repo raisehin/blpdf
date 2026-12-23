@@ -29,7 +29,7 @@ bpdf.exe <file.pdf> -o <out.txt>
 
 ## Benchmark
 
-Benchmarked with Baseten's *Inference Engineering* guide (23.03 MB, 259 pages):
+Baseten's *Inference Engineering* guide (`Inference Engineering.pdf`, 259 pages, 23.03 MB, https://www.baseten.co/inference-engineering/). 2 warm-up runs, then timed runs with `[System.Diagnostics.Stopwatch]`; medians shown. bpdf uses all cores by default; `BUILD_PAR_THREADS=1` forces one thread.
 
 | Tool | Runs (ms) | Median (ms) |
 |---|---|---|
@@ -37,7 +37,9 @@ Benchmarked with Baseten's *Inference Engineering* guide (23.03 MB, 259 pages):
 | bpdf (BuildLang, parallel) | 56.13, 55.62, 57.01, 57.08, 54.41, 55.00, 58.58 | **56.13** |
 | bpdf (BuildLang, 1 thread) | 92.1, 91.6, 91.1, 92.7, 92.7, 94.4, 92.3 | **92.34** |
 
-bpdf is **11.37x faster** than zpdf (58.67 ms across cores; 92.34 ms with `BUILD_PAR_THREADS=1`). Times are medians of repeated timed runs after warm-ups.
+bpdf is **11.89x faster** than zpdf across cores (**7.22x** on one thread). Output: zpdf 332,845 bytes; bpdf 348,771 bytes. 
+
+Reproduce: `powershell -ExecutionPolicy Bypass -File bench.ps1 -Pdf "<path to Inference Engineering.pdf or any pdf>"`
 
 ## Files
 - `bpdf.bld` — full BuildLang source (inflate + PDF parser + CLI), assembled from `inflate.bld` and `bpdf_core.bld`.
