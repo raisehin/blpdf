@@ -1,0 +1,947 @@
+// bpdf - generated from inflate.bld + bpdf_core.bld
+
+// Pure BuildLang RFC 1950 / RFC 1951 DEFLATE (zlib) inflate implementation.
+// MSB-first canonical Huffman decoding from an LSB-first bit stream.
+
+struct BitReader<'a> {
+    data: &'a Vec<u8>,
+    pos: i32,
+    bitbuf: i32,
+    bitcnt: i32,
+}
+
+impl<'a> BitReader<'a> {
+    fn fill(&mut self, n: i32) {
+        // n <= 16, so bitcnt before adding a byte is <= 15;
+        // (data byte) << bitcnt stays well within i32 range.
+        while self.bitcnt < n && self.pos >= 0 && (self.pos as usize) < self.data.len() {
+            let b: i32 = self.data[self.pos as usize] as i32;
+            self.bitbuf = self.bitbuf | (b << self.bitcnt);
+            self.pos += 1;
+            self.bitcnt += 8;
+        }
+    }
+
+    fn has_bits(&mut self, n: i32) -> bool {
+        return self.bitcnt >= n || (self.pos >= 0 && (self.pos as usize) < self.data.len());
+    }
+
+    fn get_bits(&mut self, n: i32) -> i32 {
+        if n <= 0 {
+            return 0;
+        }
+        self.fill(n);
+        let mask: i32 = (1 << n) - 1;
+        let v: i32 = self.bitbuf & mask;
+        self.bitbuf = self.bitbuf >> n;
+        self.bitcnt -= n;
+        return v;
+    }
+
+    fn align_byte(&mut self) {
+        let drop: i32 = self.bitcnt & 7;
+        self.bitbuf = self.bitbuf >> drop;
+        self.bitcnt -= drop;
+    }
+
+    // Fast table decode, with canonical slow path for longer codes.
+    fn decode(&mut self, counts: &Vec<i32>, syms: &Vec<i32>, table: &Vec<i32>) -> i32 {
+        self.decode_n(counts, syms, table, 9)
+    }
+
+    fn decode_n(&mut self, counts: &Vec<i32>, syms: &Vec<i32>, table: &Vec<i32>, tb: i32) -> i32 {
+        if self.bitcnt < tb {
+            self.fill(tb);
+        }
+        if self.bitcnt >= tb {
+            let mask: i32 = (1 << tb) - 1;
+            let e: i32 = table[(self.bitbuf & mask) as usize];
+            if e != 0 {
+                let n: i32 = e & 15;
+                self.bitbuf >>= n;
+                self.bitcnt -= n;
+                return e >> 4;
+            }
+        }
+        self.decode_slow(counts, syms)
+    }
+
+    // Canonical Huffman decoder: build code MSB-first from LSB-first bits.
+    fn decode_slow(&mut self, counts: &Vec<i32>, syms: &Vec<i32>) -> i32 {
+        let mut code: i32 = 0;
+        let mut first: i32 = 0;
+        let mut index: i32 = 0;
+        let mut len: i32 = 1;
+        while len < 16 {
+            if self.bitcnt < 1 {
+                self.fill(1);
+                if self.bitcnt < 1 { return -1; }
+            }
+            self.bitcnt -= 1;
+            code = code | (self.bitbuf & 1);
+            self.bitbuf = self.bitbuf >> 1;
+            let count: i32 = counts[len];
+            if code - count < first {
+                let k: i32 = index + (code - first);
+                if k >= 0 && (k as usize) < syms.len() {
+                    return syms[k as usize];
+                }
+                return -1;
+            }
+            index += count;
+            first = (first + count) << 1;
+            code = code << 1;
+            len += 1;
+        }
+        return -1;
+    }
+}
+
+struct Huff {
+    counts: Vec<i32>,
+    syms: Vec<i32>,
+    table: Vec<i32>,
+}
+
+fn huff_new(n: i32) -> Huff {
+    let mut t = Huff { counts: Vec::new(), syms: Vec::new(), table: Vec::new() };
+    let mut i: i32 = 0;
+    while i < 16 {
+        t.counts.push(0);
+        i += 1;
+    }
+    i = 0;
+    while i < n {
+        t.syms.push(0);
+        i += 1;
+    }
+    return t;
+}
+
+fn huff_build(lengths: &Vec<i32>, n: i32, t: &mut Huff) {
+    huff_build_n(lengths, n, t, 9);
+}
+
+fn huff_build_n(lengths: &Vec<i32>, n: i32, t: &mut Huff, tb: i32) {
+    let mut i: i32 = 0;
+    while i < 16 {
+        t.counts[i] = 0;
+        i += 1;
+    }
+    i = 0;
+    while i < n {
+        let l: i32 = lengths[i as usize];
+        if l > 0 && l < 16 {
+            t.counts[l] += 1;
+        }
+        i += 1;
+    }
+    let mut offs: Vec<i32> = Vec::new();
+    let mut sum: i32 = 0;
+    let mut len: i32 = 0;
+    while len < 16 {
+        offs.push(sum);
+        sum += t.counts[len];
+        len += 1;
+    }
+    i = 0;
+    while i < n {
+        let l: i32 = lengths[i as usize];
+        if l > 0 && l < 16 {
+            let idx: i32 = offs[l];
+            if idx >= 0 && (idx as usize) < t.syms.len() {
+                t.syms[idx as usize] = i;
+            }
+            offs[l] += 1;
+        }
+        i += 1;
+    }
+    // Build 9-bit direct lookup table (entry = sym*16 + bitlen, 0 = use slow path)
+    t.table.truncate(0);
+    i = 0;
+    while i < (1 << tb) {
+        t.table.push(0);
+        i += 1;
+    }
+    let mut code: i32 = 0;
+    let mut index: i32 = 0;
+    let mut blen: i32 = 1;
+    while blen < 16 {
+        let cnt: i32 = t.counts[blen];
+        let mut j: i32 = 0;
+        while j < cnt {
+            let sym: i32 = t.syms[(index + j) as usize];
+            if blen <= tb {
+                let mut rev: i32 = 0;
+                let mut k: i32 = 0;
+                while k < blen {
+                    rev = (rev << 1) | ((code >> k) & 1);
+                    k += 1;
+                }
+                let step: i32 = 1 << blen;
+                let mut x: i32 = rev;
+                while x < (1 << tb) {
+                    t.table[x as usize] = sym * 16 + blen;
+                    x += step;
+                }
+            }
+            code += 1;
+            j += 1;
+        }
+        index += cnt;
+        code = code << 1;
+        blen += 1;
+    }
+}
+
+fn make_fixed_tables(lit: &mut Huff, dist: &mut Huff) {
+    let mut l: Vec<i32> = Vec::new();
+    let mut i: i32 = 0;
+    while i < 288 {
+        let mut bits: i32 = 8;
+        if i >= 144 && i <= 255 {
+            bits = 9;
+        } else if i >= 256 && i <= 279 {
+            bits = 7;
+        }
+        l.push(bits);
+        i += 1;
+    }
+    huff_build(&l, 288, lit);
+    let mut d: Vec<i32> = Vec::new();
+    i = 0;
+    while i < 32 {
+        d.push(5);
+        i += 1;
+    }
+    huff_build(&d, 32, dist);
+}
+
+fn len_base(i: i32) -> i32 {
+    if i < 8 { 3 + i }
+    else if i == 8 { 11 }
+    else if i == 9 { 13 }
+    else if i == 10 { 15 }
+    else if i == 11 { 17 }
+    else if i == 12 { 19 }
+    else if i == 13 { 23 }
+    else if i == 14 { 27 }
+    else if i == 15 { 31 }
+    else if i == 16 { 35 }
+    else if i == 17 { 43 }
+    else if i == 18 { 51 }
+    else if i == 19 { 59 }
+    else if i == 20 { 67 }
+    else if i == 21 { 83 }
+    else if i == 22 { 99 }
+    else if i == 23 { 115 }
+    else if i == 24 { 131 }
+    else if i == 25 { 163 }
+    else if i == 26 { 195 }
+    else if i == 27 { 227 }
+    else { 258 }
+}
+
+fn len_extra(i: i32) -> i32 {
+    if i < 8 { 0 }
+    else if i < 12 { 1 }
+    else if i < 16 { 2 }
+    else if i < 20 { 3 }
+    else if i < 24 { 4 }
+    else if i < 28 { 5 }
+    else { 0 }
+}
+
+fn dist_base(i: i32) -> i32 {
+    if i < 4 { 1 + i }
+    else if i == 4 { 5 }
+    else if i == 5 { 7 }
+    else if i == 6 { 9 }
+    else if i == 7 { 13 }
+    else if i == 8 { 17 }
+    else if i == 9 { 25 }
+    else if i == 10 { 33 }
+    else if i == 11 { 49 }
+    else if i == 12 { 65 }
+    else if i == 13 { 97 }
+    else if i == 14 { 129 }
+    else if i == 15 { 193 }
+    else if i == 16 { 257 }
+    else if i == 17 { 385 }
+    else if i == 18 { 513 }
+    else if i == 19 { 769 }
+    else if i == 20 { 1025 }
+    else if i == 21 { 1537 }
+    else if i == 22 { 2049 }
+    else if i == 23 { 3073 }
+    else if i == 24 { 4097 }
+    else if i == 25 { 6145 }
+    else if i == 26 { 8193 }
+    else if i == 27 { 12289 }
+    else if i == 28 { 16385 }
+    else { 24577 }
+}
+
+fn dist_extra(i: i32) -> i32 {
+    if i < 4 { 0 }
+    else if i < 6 { 1 }
+    else if i < 8 { 2 }
+    else if i < 10 { 3 }
+    else if i < 12 { 4 }
+    else if i < 14 { 5 }
+    else if i < 16 { 6 }
+    else if i < 18 { 7 }
+    else if i < 20 { 8 }
+    else if i < 22 { 9 }
+    else if i < 24 { 10 }
+    else if i < 26 { 11 }
+    else if i < 28 { 12 }
+    else { 13 }
+}
+
+// Inflate one Huffman-coded block; returns 0 on end-of-block, -1 on error.
+fn inflate_huffman_block(br: &mut BitReader, lit: &Huff, dist: &Huff, out: &mut Vec<u8>) -> i32 {
+    let mut guard: i32 = 0;
+    while br.has_bits(1) {
+        guard += 1;
+        let sym: i32 = br.decode(&lit.counts, &lit.syms, &lit.table);
+        if sym < 0 {
+            return -1;
+        }
+        if sym < 256 {
+            out.push(sym as u8);
+        } else if sym == 256 {
+            return 0;
+        } else {
+            let li: i32 = sym - 257;
+            if li < 0 || li >= 29 {
+                return -1;
+            }
+            let length: i32 = len_base(li) + br.get_bits(len_extra(li));
+            let dsym: i32 = br.decode(&dist.counts, &dist.syms, &dist.table);
+            if dsym < 0 || dsym >= 30 {
+                return -1;
+            }
+            let distance: i32 = dist_base(dsym) + br.get_bits(dist_extra(dsym));
+            let avail: i32 = out.len() as i32;
+            if distance <= 0 || distance > avail || length <= 0 {
+                return -1;
+            }
+            let mut k: i32 = 0;
+            while k < length {
+                let src: i32 = (out.len() as i32) - distance;
+                if src < 0 {
+                    return -1;
+                }
+                let b: u8 = out[src as usize];
+                out.push(b);
+                k += 1;
+            }
+        }
+        if guard > 200000000 {
+            return -1;
+        }
+    }
+    return -1;
+}
+
+// Read dynamic Huffman header and inflate the block.
+fn order_at(i: i32) -> i32 {
+    if i == 0 { 16 }
+    else if i == 1 { 17 }
+    else if i == 2 { 18 }
+    else if i == 3 { 0 }
+    else if i == 4 { 8 }
+    else if i == 5 { 7 }
+    else if i == 6 { 9 }
+    else if i == 7 { 6 }
+    else if i == 8 { 10 }
+    else if i == 9 { 5 }
+    else if i == 10 { 11 }
+    else if i == 11 { 4 }
+    else if i == 12 { 12 }
+    else if i == 13 { 3 }
+    else if i == 14 { 13 }
+    else if i == 15 { 2 }
+    else if i == 16 { 14 }
+    else if i == 17 { 1 }
+    else { 15 }
+}
+
+fn inflate_dynamic_block(br: &mut BitReader, out: &mut Vec<u8>) -> i32 {
+    let hlit: i32 = br.get_bits(5) + 257;
+    let hdist: i32 = br.get_bits(5) + 1;
+    let hclen: i32 = br.get_bits(4) + 4;
+    let mut cl_lens: Vec<i32> = Vec::with_capacity(19);
+    let mut i: i32 = 0;
+    while i < 19 {
+        cl_lens.push(0);
+        i += 1;
+    }
+    i = 0;
+    while i < hclen {
+        let idx: i32 = order_at(i);
+        cl_lens[idx as usize] = br.get_bits(3);
+        i += 1;
+    }
+    let mut cl = huff_new(19);
+    huff_build(&cl_lens, 19, &mut cl);
+
+    let total: i32 = hlit + hdist;
+    let mut lens: Vec<i32> = Vec::with_capacity(total as usize);
+    i = 0;
+    while i < total {
+        lens.push(0);
+        i += 1;
+    }
+    i = 0;
+    let mut prev: i32 = 0;
+    while i < total {
+        let sym: i32 = br.decode(&cl.counts, &cl.syms, &cl.table);
+        if sym < 0 {
+            return -1;
+        }
+        if sym <= 15 {
+            lens[i as usize] = sym;
+            prev = sym;
+            i += 1;
+        } else if sym == 16 {
+            if i <= 0 {
+                return -1;
+            }
+            let rep: i32 = 3 + br.get_bits(2);
+            let mut r: i32 = 0;
+            while r < rep {
+                if i >= total {
+                    return -1;
+                }
+                lens[i as usize] = prev;
+                i += 1;
+                r += 1;
+            }
+        } else if sym == 17 {
+            let rep: i32 = 3 + br.get_bits(3);
+            let mut r: i32 = 0;
+            while r < rep {
+                if i >= total {
+                    return -1;
+                }
+                lens[i as usize] = 0;
+                i += 1;
+                r += 1;
+            }
+            prev = 0;
+        } else if sym == 18 {
+            let rep: i32 = 11 + br.get_bits(7);
+            let mut r: i32 = 0;
+            while r < rep {
+                if i >= total {
+                    return -1;
+                }
+                lens[i as usize] = 0;
+                i += 1;
+                r += 1;
+            }
+            prev = 0;
+        } else {
+            return -1;
+        }
+    }
+    let mut lit = huff_new(hlit);
+    let mut dist = huff_new(hdist);
+    huff_build(&lens, hlit, &mut lit);
+    let mut d_lens: Vec<i32> = Vec::with_capacity(hdist as usize);
+    i = 0;
+    while i < hdist {
+        d_lens.push(lens[(hlit + i) as usize]);
+        i += 1;
+    }
+    huff_build(&d_lens, hdist, &mut dist);
+    return inflate_huffman_block(br, &lit, &dist, out);
+}
+
+fn inflate_zlib(data: &Vec<u8>, start: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(8192);
+    if start + 2 > data.len() {
+        return out;
+    }
+    // Skip 2-byte zlib header (CMF, FLG). Handle optional preset dictionary (FDICT).
+    let mut pos: usize = start + 2;
+    let flg: i32 = data[start + 1] as i32;
+    if (flg & 32) != 0 {
+        if start + 6 > data.len() {
+            return out;
+        }
+        pos = start + 6;
+    }
+    let mut br = BitReader { data: data, pos: pos as i32, bitbuf: 0, bitcnt: 0 };
+
+    let mut last: i32 = 0;
+    let mut err: i32 = 0;
+    while last == 0 && err == 0 {
+        if !br.has_bits(3) {
+            break;
+        }
+        last = br.get_bits(1);
+        let btype: i32 = br.get_bits(2);
+        if btype == 0 {
+            br.align_byte();
+            if !br.has_bits(16) {
+                err = 1;
+                break;
+            }
+            let len: i32 = br.get_bits(16);
+            let nlen: i32 = br.get_bits(16);
+            if (len ^ nlen) != 65535 {
+                err = 1;
+                break;
+            }
+            let mut k: i32 = 0;
+            while k < len {
+                if !br.has_bits(8) {
+                    err = 1;
+                    break;
+                }
+                out.push(br.get_bits(8) as u8);
+                k += 1;
+            }
+        } else if btype == 1 {
+            let mut lit = huff_new(288);
+            let mut dist = huff_new(32);
+            make_fixed_tables(&mut lit, &mut dist);
+            err = inflate_huffman_block(&mut br, &lit, &dist, &mut out);
+        } else if btype == 2 {
+            err = inflate_dynamic_block(&mut br, &mut out);
+        } else {
+            err = 1;
+        }
+    }
+    return out;
+}
+
+fn adler32(data: &Vec<u8>) -> i32 {
+    let mut a: i32 = 1;
+    let mut b: i32 = 0;
+    let mut i: usize = 0;
+    while i < data.len() {
+        a += data[i] as i32;
+        b += a;
+        if a >= 65521 {
+            a -= 65521;
+        }
+        if b >= 65521 {
+            b -= 65521;
+        }
+        i += 1;
+    }
+    return (b << 16) | a;
+}
+
+// bpdf - PDF text extractor written in BuildLang
+// Pure text-layer extraction: DEFLATE/zlib streams + PDF content operators.
+
+fn is_ws(c: u8) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 0
+}
+
+fn is_delim(c: u8) -> bool {
+    c == 40 || c == 41 || c == 60 || c == 62 || c == 91 || c == 93 || c == 123 || c == 125 || c == 47 || c == 37
+}
+
+fn slice_bytes(data: &Vec<u8>, a: usize, b: usize) -> Vec<u8> {
+    let end = if b < data.len() { b } else { data.len() };
+    if a >= end { return Vec::new(); }
+    let mut out: Vec<u8> = Vec::with_capacity(end - a);
+    let mut i = a;
+    while i < end {
+        out.push(data[i]);
+        i = i + 1;
+    }
+    out
+}
+
+fn hex_val(c: u8) -> i32 {
+    if c >= 48 && c <= 57 { (c - 48) as i32 }
+    else if c >= 65 && c <= 70 { (c - 65) as i32 + 10 }
+    else if c >= 97 && c <= 102 { (c - 97) as i32 + 10 }
+    else { -1 }
+}
+
+fn cp1252(c: i32) -> i32 {
+    if c == 128 { 8364 }
+    else if c == 130 { 8218 }
+    else if c == 131 { 402 }
+    else if c == 132 { 8222 }
+    else if c == 133 { 8230 }
+    else if c == 134 { 8224 }
+    else if c == 135 { 8225 }
+    else if c == 136 { 710 }
+    else if c == 137 { 8240 }
+    else if c == 138 { 352 }
+    else if c == 139 { 8249 }
+    else if c == 140 { 338 }
+    else if c == 142 { 381 }
+    else if c == 145 { 8216 }
+    else if c == 146 { 8217 }
+    else if c == 147 { 8220 }
+    else if c == 148 { 8221 }
+    else if c == 149 { 8226 }
+    else if c == 150 { 8211 }
+    else if c == 151 { 8212 }
+    else if c == 152 { 732 }
+    else if c == 153 { 8482 }
+    else if c == 154 { 353 }
+    else if c == 155 { 8250 }
+    else if c == 156 { 339 }
+    else if c == 158 { 382 }
+    else if c == 159 { 376 }
+    else { 32 }
+}
+
+fn append_cp(out: &mut Vec<u8>, c: i32) {
+    if c < 32 {
+        if c == 9 || c == 10 || c == 13 { out.push(32 as u8); }
+        return;
+    }
+    if c < 128 {
+        out.push(c as u8);
+        return;
+    }
+    let v = if c <= 159 { cp1252(c) } else { c };
+    if v < 2048 {
+        out.push((192 | (v >> 6)) as u8);
+        out.push((128 | (v & 63)) as u8);
+    } else {
+        out.push((224 | (v >> 12)) as u8);
+        out.push((128 | ((v >> 6) & 63)) as u8);
+        out.push((128 | (v & 63)) as u8);
+    }
+}
+
+fn parse_lit(data: &Vec<u8>, start: usize, out: &mut Vec<u8>) -> usize {
+    let mut depth = 1;
+    let mut i = start + 1;
+    while i < data.len() && depth > 0 {
+        let c = data[i];
+        if c == 92 { // backslash
+            i = i + 1;
+            if i >= data.len() { break; }
+            let e = data[i];
+            if e == 110 { append_cp(out, 10); i = i + 1; }
+            else if e == 114 { append_cp(out, 13); i = i + 1; }
+            else if e == 116 { append_cp(out, 9); i = i + 1; }
+            else if e == 98 { append_cp(out, 8); i = i + 1; }
+            else if e == 102 { append_cp(out, 12); i = i + 1; }
+            else if e == 40 { append_cp(out, 40); i = i + 1; }
+            else if e == 41 { append_cp(out, 41); i = i + 1; }
+            else if e == 92 { append_cp(out, 92); i = i + 1; }
+            else if e == 13 {
+                i = i + 1;
+                if i < data.len() && data[i] == 10 { i = i + 1; }
+            } else if e == 10 { i = i + 1; }
+            else if e >= 48 && e <= 55 {
+                let mut v = 0;
+                let mut k = 0;
+                while k < 3 && i < data.len() && data[i] >= 48 && data[i] <= 55 {
+                    v = v * 8 + (data[i] - 48) as i32;
+                    i = i + 1;
+                    k = k + 1;
+                }
+                append_cp(out, v & 255);
+            } else {
+                append_cp(out, e as i32);
+                i = i + 1;
+            }
+        } else if c == 40 {
+            depth = depth + 1;
+            append_cp(out, 40);
+            i = i + 1;
+        } else if c == 41 {
+            depth = depth - 1;
+            if depth > 0 { append_cp(out, 41); }
+            i = i + 1;
+        } else if c == 13 {
+            i = i + 1;
+            if i < data.len() && data[i] == 10 { i = i + 1; }
+            append_cp(out, 10);
+        } else {
+            append_cp(out, c as i32);
+            i = i + 1;
+        }
+    }
+    i
+}
+
+fn parse_hex(data: &Vec<u8>, start: usize, out: &mut Vec<u8>) -> usize {
+    let mut i = start + 1;
+    let mut hi = -1;
+    while i < data.len() && data[i] != 62 {
+        let v = hex_val(data[i]);
+        if v >= 0 {
+            if hi < 0 { hi = v; }
+            else {
+                append_cp(out, (hi * 16 + v) & 255);
+                hi = -1;
+            }
+        }
+        i = i + 1;
+    }
+    if i < data.len() { i = i + 1; }
+    i
+}
+
+// Direct-emit content parser: no per-token allocations.
+fn extract_content(data: &Vec<u8>, out: &mut Vec<u8>) -> bool {
+    let mut in_tj = false;
+    let mut saw_bt = false;
+    let mut saw_tj = false;
+    let mut i = 0;
+    while i < data.len() {
+        let c = data[i];
+        if is_ws(c) {
+            i = i + 1;
+            continue;
+        }
+        if c == 37 { // comment
+            while i < data.len() && data[i] != 10 && data[i] != 13 { i = i + 1; }
+            continue;
+        }
+        if c == 40 {
+            i = parse_lit(data, i, out);
+            continue;
+        }
+        if c == 60 {
+            if i + 1 < data.len() && data[i + 1] == 60 {
+                i = i + 2;
+                continue;
+            }
+            i = parse_hex(data, i, out);
+            continue;
+        }
+        if c == 62 && i + 1 < data.len() && data[i + 1] == 62 {
+            i = i + 2;
+            continue;
+        }
+        if c == 91 { in_tj = true; i = i + 1; continue; }
+        if c == 93 { in_tj = false; i = i + 1; continue; }
+        if c == 47 {
+            i = i + 1;
+            while i < data.len() && !is_ws(data[i]) && !is_delim(data[i]) { i = i + 1; }
+            continue;
+        }
+        if is_delim(c) { i = i + 1; continue; }
+
+        let start = i;
+        while i < data.len() && !is_ws(data[i]) && !is_delim(data[i]) {
+            i = i + 1;
+        }
+        let len = i - start;
+        if len == 0 { i = i + 1; continue; }
+
+        let f = data[start];
+        if len == 2 && f == 66 && data[start + 1] == 84 { saw_bt = true; }
+        let is_tj = (len == 2 && f == 84 && data[start + 1] == 106)
+            || (len == 3 && f == 84 && data[start + 1] == 74 && data[start + 2] == 77)
+            || (len == 1 && (f == 39 || f == 34));
+        if is_tj { saw_tj = true; }
+        let is_line = (len == 2 && f == 84 && (data[start + 1] == 100 || data[start + 1] == 68 || data[start + 1] == 42 || data[start + 1] == 109))
+            || (len == 2 && f == 69 && data[start + 1] == 84);
+
+        if is_tj || is_line {
+            out.push(10);
+            in_tj = false;
+        } else if in_tj && (f == 45 || (f >= 48 && f <= 57)) {
+            let mut k = start;
+            let mut neg = false;
+            if f == 45 { neg = true; k = k + 1; }
+            let mut num: i32 = 0;
+            let mut ok = k < i;
+            while k < i {
+                if data[k] < 48 || data[k] > 57 { ok = false; }
+                else if num < 100000000 { num = num * 10 + (data[k] - 48) as i32; }
+                else { ok = false; }
+                k = k + 1;
+            }
+            if ok {
+                if neg { num = -num; }
+                if num < -180 { out.push(32); }
+            }
+        }
+    }
+    out.push(10);
+    saw_bt && saw_tj
+}
+
+fn mk(s: str) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        v.push(s[i] as u8);
+        i = i + 1;
+    }
+    v
+}
+
+fn find_word(data: &Vec<u8>, w: &Vec<u8>, from: usize) -> i32 {
+    let n = data.len();
+    let m = w.len();
+    let c0 = w[0];
+    let mut i = from;
+    while i + m <= n {
+        if data[i] == c0 {
+            let mut j = 1;
+            while j < m && data[i + j] == w[j] { j = j + 1; }
+            if j == m { return i as i32; }
+        }
+        i = i + 1;
+    }
+    -1
+}
+
+fn stream_data_start(data: &Vec<u8>, pos: usize) -> i32 {
+    let mut i = pos + 6;
+    if i >= data.len() { return -1; }
+    if data[i] == 13 { i = i + 1; if i < data.len() && data[i] == 10 { i = i + 1; } }
+    else if data[i] == 10 { i = i + 1; }
+    else { return -1; }
+    i as i32
+}
+
+// Parse `/Length N` from a stream dictionary head (nearest value wins).
+fn parse_length(head: &Vec<u8>) -> i32 {
+    let n = head.len();
+    let mut i = 0;
+    while i + 7 <= n {
+        if head[i] == 47 && head[i + 1] == 76 && head[i + 2] == 101 && head[i + 3] == 110
+            && head[i + 4] == 103 && head[i + 5] == 116 && head[i + 6] == 104 {
+            let mut j = i + 7;
+            while j < n && is_ws(head[j]) { j = j + 1; }
+            let st = j;
+            let mut v: i32 = 0;
+            while j < n && head[j] >= 48 && head[j] <= 57 {
+                if v < 100000000 { v = v * 10 + (head[j] - 48) as i32; }
+                j = j + 1;
+            }
+            if j > st { return v; }
+            return -1;
+        }
+        i = i + 1;
+    }
+    -1
+}
+
+// Index of `endstream` at `at` after optional whitespace, or -1.
+fn endstream_at(data: &Vec<u8>, at: usize) -> i32 {
+    let n = data.len();
+    let mut i = at;
+    let mut w = 0;
+    while i < n && w < 4 && (data[i] == 10 || data[i] == 13 || data[i] == 32) { i = i + 1; w = w + 1; }
+    if i + 9 <= n
+        && data[i] == 101 && data[i + 1] == 110 && data[i + 2] == 100 && data[i + 3] == 115
+        && data[i + 4] == 116 && data[i + 5] == 114 && data[i + 6] == 101 && data[i + 7] == 97
+        && data[i + 8] == 109 {
+        return i as i32;
+    }
+    -1
+}
+
+// Skip streams that are images, fonts, CMaps, metadata, or compressed object streams.
+fn dict_skip(head: &Vec<u8>, skip_words: &Vec<Vec<u8>>) -> bool {
+    let mut k = 0;
+    while k < skip_words.len() {
+        if find_word(head, &skip_words[k], 0) >= 0 { return true; }
+        k = k + 1;
+    }
+    false
+}
+
+fn main() ~ Console + FileSystem + Environment {
+    let argc = args_count();
+    if argc < 2 {
+        println!("usage: bpdf <file.pdf> [-o out.txt]");
+        return;
+    }
+    let path = args_get(1);
+    let mut out_path = "";
+    if argc >= 4 {
+        out_path = args_get(3);
+    }
+    let pdf = read_file_bytes(path);
+    let mut out: Vec<u8> = Vec::new();
+    let stream_kw = mk("stream");
+    let end_kw = mk("endstream");
+    let flate_kw = mk("FlateDecode");
+    let mut skip_words: Vec<Vec<u8>> = Vec::new();
+    skip_words.push(mk("/Image"));
+    skip_words.push(mk("/DCTDecode"));
+    skip_words.push(mk("/JPXDecode"));
+    skip_words.push(mk("/CCITTFaxDecode"));
+    skip_words.push(mk("/JBIG2Decode"));
+    skip_words.push(mk("/FontFile"));
+    skip_words.push(mk("/ToUnicode"));
+    skip_words.push(mk("/CIDSet"));
+    skip_words.push(mk("/Metadata"));
+    skip_words.push(mk("/ObjStm"));
+    skip_words.push(mk("/EmbeddedFile"));
+    skip_words.push(mk("/Type/XObject"));
+    skip_words.push(mk("/Subtype/Image"));
+    let mut from: usize = 0;
+    let mut streams = 0;
+    loop {
+        let p = find_word(&pdf, &stream_kw, from);
+        if p < 0 { break; }
+        let s = stream_data_start(&pdf, p as usize);
+        if s < 0 { from = (p as usize) + 6; continue; }
+        let back = if (p as usize) > 600 { (p as usize) - 600 } else { 0 };
+        let head = slice_bytes(&pdf, back, p as usize);
+        let mut e2: usize = 0;
+        let mut e: usize = 0;
+        let mut found = false;
+        let ln = parse_length(&head);
+        if ln >= 0 {
+            let cand = (s as usize) + (ln as usize);
+            if cand <= pdf.len() {
+                let es = endstream_at(&pdf, cand);
+                if es >= 0 {
+                    e2 = cand;
+                    e = es as usize;
+                    found = true;
+                }
+            }
+        }
+        if !found {
+            let ee = find_word(&pdf, &end_kw, s as usize);
+            if ee < 0 { break; }
+            e = ee as usize;
+            e2 = e;
+            if e2 > (s as usize) && pdf[e2 - 1] == 10 { e2 = e2 - 1; }
+            if e2 > (s as usize) && pdf[e2 - 1] == 13 { e2 = e2 - 1; }
+        }
+        let mut content: Vec<u8> = Vec::new();
+        if !dict_skip(&head, &skip_words) {
+            let is_flate = find_word(&head, &flate_kw, 0) >= 0;
+            let is_zlib = e2 > (s as usize) + 2
+                && (pdf[s as usize] & 15) == 8
+                && (((pdf[s as usize] as i32) * 256 + (pdf[(s as usize) + 1] as i32)) % 31 == 0);
+            if is_flate || is_zlib {
+                content = inflate_zlib(&pdf, s as usize);
+            } else {
+                content = slice_bytes(&pdf, s as usize, e2);
+            }
+        }
+        let mark = out.len();
+        if extract_content(&content, &mut out) {
+            streams = streams + 1;
+        } else {
+            out.truncate(mark);
+        }
+        from = e + 9;
+    }
+    if out_path.len() > 0 {
+        write_file_bytes(out_path, &out);
+        println!("bpdf: {} streams, {} bytes -> {}", streams, out.len(), out_path);
+    } else {
+        let s = String::from_utf8_lossy(out);
+        println!("{}", s);
+    }
+}

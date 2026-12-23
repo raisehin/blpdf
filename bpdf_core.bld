@@ -1,0 +1,408 @@
+// bpdf - PDF text extractor written in BuildLang
+// Pure text-layer extraction: DEFLATE/zlib streams + PDF content operators.
+
+fn is_ws(c: u8) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 0
+}
+
+fn is_delim(c: u8) -> bool {
+    c == 40 || c == 41 || c == 60 || c == 62 || c == 91 || c == 93 || c == 123 || c == 125 || c == 47 || c == 37
+}
+
+fn slice_bytes(data: &Vec<u8>, a: usize, b: usize) -> Vec<u8> {
+    let end = if b < data.len() { b } else { data.len() };
+    if a >= end { return Vec::new(); }
+    let mut out: Vec<u8> = Vec::with_capacity(end - a);
+    let mut i = a;
+    while i < end {
+        out.push(data[i]);
+        i = i + 1;
+    }
+    out
+}
+
+fn hex_val(c: u8) -> i32 {
+    if c >= 48 && c <= 57 { (c - 48) as i32 }
+    else if c >= 65 && c <= 70 { (c - 65) as i32 + 10 }
+    else if c >= 97 && c <= 102 { (c - 97) as i32 + 10 }
+    else { -1 }
+}
+
+fn cp1252(c: i32) -> i32 {
+    if c == 128 { 8364 }
+    else if c == 130 { 8218 }
+    else if c == 131 { 402 }
+    else if c == 132 { 8222 }
+    else if c == 133 { 8230 }
+    else if c == 134 { 8224 }
+    else if c == 135 { 8225 }
+    else if c == 136 { 710 }
+    else if c == 137 { 8240 }
+    else if c == 138 { 352 }
+    else if c == 139 { 8249 }
+    else if c == 140 { 338 }
+    else if c == 142 { 381 }
+    else if c == 145 { 8216 }
+    else if c == 146 { 8217 }
+    else if c == 147 { 8220 }
+    else if c == 148 { 8221 }
+    else if c == 149 { 8226 }
+    else if c == 150 { 8211 }
+    else if c == 151 { 8212 }
+    else if c == 152 { 732 }
+    else if c == 153 { 8482 }
+    else if c == 154 { 353 }
+    else if c == 155 { 8250 }
+    else if c == 156 { 339 }
+    else if c == 158 { 382 }
+    else if c == 159 { 376 }
+    else { 32 }
+}
+
+fn append_cp(out: &mut Vec<u8>, c: i32) {
+    if c < 32 {
+        if c == 9 || c == 10 || c == 13 { out.push(32 as u8); }
+        return;
+    }
+    if c < 128 {
+        out.push(c as u8);
+        return;
+    }
+    let v = if c <= 159 { cp1252(c) } else { c };
+    if v < 2048 {
+        out.push((192 | (v >> 6)) as u8);
+        out.push((128 | (v & 63)) as u8);
+    } else {
+        out.push((224 | (v >> 12)) as u8);
+        out.push((128 | ((v >> 6) & 63)) as u8);
+        out.push((128 | (v & 63)) as u8);
+    }
+}
+
+fn parse_lit(data: &Vec<u8>, start: usize, out: &mut Vec<u8>) -> usize {
+    let mut depth = 1;
+    let mut i = start + 1;
+    while i < data.len() && depth > 0 {
+        let c = data[i];
+        if c == 92 { // backslash
+            i = i + 1;
+            if i >= data.len() { break; }
+            let e = data[i];
+            if e == 110 { append_cp(out, 10); i = i + 1; }
+            else if e == 114 { append_cp(out, 13); i = i + 1; }
+            else if e == 116 { append_cp(out, 9); i = i + 1; }
+            else if e == 98 { append_cp(out, 8); i = i + 1; }
+            else if e == 102 { append_cp(out, 12); i = i + 1; }
+            else if e == 40 { append_cp(out, 40); i = i + 1; }
+            else if e == 41 { append_cp(out, 41); i = i + 1; }
+            else if e == 92 { append_cp(out, 92); i = i + 1; }
+            else if e == 13 {
+                i = i + 1;
+                if i < data.len() && data[i] == 10 { i = i + 1; }
+            } else if e == 10 { i = i + 1; }
+            else if e >= 48 && e <= 55 {
+                let mut v = 0;
+                let mut k = 0;
+                while k < 3 && i < data.len() && data[i] >= 48 && data[i] <= 55 {
+                    v = v * 8 + (data[i] - 48) as i32;
+                    i = i + 1;
+                    k = k + 1;
+                }
+                append_cp(out, v & 255);
+            } else {
+                append_cp(out, e as i32);
+                i = i + 1;
+            }
+        } else if c == 40 {
+            depth = depth + 1;
+            append_cp(out, 40);
+            i = i + 1;
+        } else if c == 41 {
+            depth = depth - 1;
+            if depth > 0 { append_cp(out, 41); }
+            i = i + 1;
+        } else if c == 13 {
+            i = i + 1;
+            if i < data.len() && data[i] == 10 { i = i + 1; }
+            append_cp(out, 10);
+        } else {
+            append_cp(out, c as i32);
+            i = i + 1;
+        }
+    }
+    i
+}
+
+fn parse_hex(data: &Vec<u8>, start: usize, out: &mut Vec<u8>) -> usize {
+    let mut i = start + 1;
+    let mut hi = -1;
+    while i < data.len() && data[i] != 62 {
+        let v = hex_val(data[i]);
+        if v >= 0 {
+            if hi < 0 { hi = v; }
+            else {
+                append_cp(out, (hi * 16 + v) & 255);
+                hi = -1;
+            }
+        }
+        i = i + 1;
+    }
+    if i < data.len() { i = i + 1; }
+    i
+}
+
+// Direct-emit content parser: no per-token allocations.
+fn extract_content(data: &Vec<u8>, out: &mut Vec<u8>) -> bool {
+    let mut in_tj = false;
+    let mut saw_bt = false;
+    let mut saw_tj = false;
+    let mut i = 0;
+    while i < data.len() {
+        let c = data[i];
+        if is_ws(c) {
+            i = i + 1;
+            continue;
+        }
+        if c == 37 { // comment
+            while i < data.len() && data[i] != 10 && data[i] != 13 { i = i + 1; }
+            continue;
+        }
+        if c == 40 {
+            i = parse_lit(data, i, out);
+            continue;
+        }
+        if c == 60 {
+            if i + 1 < data.len() && data[i + 1] == 60 {
+                i = i + 2;
+                continue;
+            }
+            i = parse_hex(data, i, out);
+            continue;
+        }
+        if c == 62 && i + 1 < data.len() && data[i + 1] == 62 {
+            i = i + 2;
+            continue;
+        }
+        if c == 91 { in_tj = true; i = i + 1; continue; }
+        if c == 93 { in_tj = false; i = i + 1; continue; }
+        if c == 47 {
+            i = i + 1;
+            while i < data.len() && !is_ws(data[i]) && !is_delim(data[i]) { i = i + 1; }
+            continue;
+        }
+        if is_delim(c) { i = i + 1; continue; }
+
+        let start = i;
+        while i < data.len() && !is_ws(data[i]) && !is_delim(data[i]) {
+            i = i + 1;
+        }
+        let len = i - start;
+        if len == 0 { i = i + 1; continue; }
+
+        let f = data[start];
+        if len == 2 && f == 66 && data[start + 1] == 84 { saw_bt = true; }
+        let is_tj = (len == 2 && f == 84 && data[start + 1] == 106)
+            || (len == 3 && f == 84 && data[start + 1] == 74 && data[start + 2] == 77)
+            || (len == 1 && (f == 39 || f == 34));
+        if is_tj { saw_tj = true; }
+        let is_line = (len == 2 && f == 84 && (data[start + 1] == 100 || data[start + 1] == 68 || data[start + 1] == 42 || data[start + 1] == 109))
+            || (len == 2 && f == 69 && data[start + 1] == 84);
+
+        if is_tj || is_line {
+            out.push(10);
+            in_tj = false;
+        } else if in_tj && (f == 45 || (f >= 48 && f <= 57)) {
+            let mut k = start;
+            let mut neg = false;
+            if f == 45 { neg = true; k = k + 1; }
+            let mut num: i32 = 0;
+            let mut ok = k < i;
+            while k < i {
+                if data[k] < 48 || data[k] > 57 { ok = false; }
+                else if num < 100000000 { num = num * 10 + (data[k] - 48) as i32; }
+                else { ok = false; }
+                k = k + 1;
+            }
+            if ok {
+                if neg { num = -num; }
+                if num < -180 { out.push(32); }
+            }
+        }
+    }
+    out.push(10);
+    saw_bt && saw_tj
+}
+
+fn mk(s: str) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        v.push(s[i] as u8);
+        i = i + 1;
+    }
+    v
+}
+
+fn find_word(data: &Vec<u8>, w: &Vec<u8>, from: usize) -> i32 {
+    let n = data.len();
+    let m = w.len();
+    let c0 = w[0];
+    let mut i = from;
+    while i + m <= n {
+        if data[i] == c0 {
+            let mut j = 1;
+            while j < m && data[i + j] == w[j] { j = j + 1; }
+            if j == m { return i as i32; }
+        }
+        i = i + 1;
+    }
+    -1
+}
+
+fn stream_data_start(data: &Vec<u8>, pos: usize) -> i32 {
+    let mut i = pos + 6;
+    if i >= data.len() { return -1; }
+    if data[i] == 13 { i = i + 1; if i < data.len() && data[i] == 10 { i = i + 1; } }
+    else if data[i] == 10 { i = i + 1; }
+    else { return -1; }
+    i as i32
+}
+
+// Parse `/Length N` from a stream dictionary head (nearest value wins).
+fn parse_length(head: &Vec<u8>) -> i32 {
+    let n = head.len();
+    let mut i = 0;
+    while i + 7 <= n {
+        if head[i] == 47 && head[i + 1] == 76 && head[i + 2] == 101 && head[i + 3] == 110
+            && head[i + 4] == 103 && head[i + 5] == 116 && head[i + 6] == 104 {
+            let mut j = i + 7;
+            while j < n && is_ws(head[j]) { j = j + 1; }
+            let st = j;
+            let mut v: i32 = 0;
+            while j < n && head[j] >= 48 && head[j] <= 57 {
+                if v < 100000000 { v = v * 10 + (head[j] - 48) as i32; }
+                j = j + 1;
+            }
+            if j > st { return v; }
+            return -1;
+        }
+        i = i + 1;
+    }
+    -1
+}
+
+// Index of `endstream` at `at` after optional whitespace, or -1.
+fn endstream_at(data: &Vec<u8>, at: usize) -> i32 {
+    let n = data.len();
+    let mut i = at;
+    let mut w = 0;
+    while i < n && w < 4 && (data[i] == 10 || data[i] == 13 || data[i] == 32) { i = i + 1; w = w + 1; }
+    if i + 9 <= n
+        && data[i] == 101 && data[i + 1] == 110 && data[i + 2] == 100 && data[i + 3] == 115
+        && data[i + 4] == 116 && data[i + 5] == 114 && data[i + 6] == 101 && data[i + 7] == 97
+        && data[i + 8] == 109 {
+        return i as i32;
+    }
+    -1
+}
+
+// Skip streams that are images, fonts, CMaps, metadata, or compressed object streams.
+fn dict_skip(head: &Vec<u8>, skip_words: &Vec<Vec<u8>>) -> bool {
+    let mut k = 0;
+    while k < skip_words.len() {
+        if find_word(head, &skip_words[k], 0) >= 0 { return true; }
+        k = k + 1;
+    }
+    false
+}
+
+fn main() ~ Console + FileSystem + Environment {
+    let argc = args_count();
+    if argc < 2 {
+        println!("usage: bpdf <file.pdf> [-o out.txt]");
+        return;
+    }
+    let path = args_get(1);
+    let mut out_path = "";
+    if argc >= 4 {
+        out_path = args_get(3);
+    }
+    let pdf = read_file_bytes(path);
+    let mut out: Vec<u8> = Vec::new();
+    let stream_kw = mk("stream");
+    let end_kw = mk("endstream");
+    let flate_kw = mk("FlateDecode");
+    let mut skip_words: Vec<Vec<u8>> = Vec::new();
+    skip_words.push(mk("/Image"));
+    skip_words.push(mk("/DCTDecode"));
+    skip_words.push(mk("/JPXDecode"));
+    skip_words.push(mk("/CCITTFaxDecode"));
+    skip_words.push(mk("/JBIG2Decode"));
+    skip_words.push(mk("/FontFile"));
+    skip_words.push(mk("/ToUnicode"));
+    skip_words.push(mk("/CIDSet"));
+    skip_words.push(mk("/Metadata"));
+    skip_words.push(mk("/ObjStm"));
+    skip_words.push(mk("/EmbeddedFile"));
+    skip_words.push(mk("/Type/XObject"));
+    skip_words.push(mk("/Subtype/Image"));
+    let mut from: usize = 0;
+    let mut streams = 0;
+    loop {
+        let p = find_word(&pdf, &stream_kw, from);
+        if p < 0 { break; }
+        let s = stream_data_start(&pdf, p as usize);
+        if s < 0 { from = (p as usize) + 6; continue; }
+        let back = if (p as usize) > 600 { (p as usize) - 600 } else { 0 };
+        let head = slice_bytes(&pdf, back, p as usize);
+        let mut e2: usize = 0;
+        let mut e: usize = 0;
+        let mut found = false;
+        let ln = parse_length(&head);
+        if ln >= 0 {
+            let cand = (s as usize) + (ln as usize);
+            if cand <= pdf.len() {
+                let es = endstream_at(&pdf, cand);
+                if es >= 0 {
+                    e2 = cand;
+                    e = es as usize;
+                    found = true;
+                }
+            }
+        }
+        if !found {
+            let ee = find_word(&pdf, &end_kw, s as usize);
+            if ee < 0 { break; }
+            e = ee as usize;
+            e2 = e;
+            if e2 > (s as usize) && pdf[e2 - 1] == 10 { e2 = e2 - 1; }
+            if e2 > (s as usize) && pdf[e2 - 1] == 13 { e2 = e2 - 1; }
+        }
+        let mut content: Vec<u8> = Vec::new();
+        if !dict_skip(&head, &skip_words) {
+            let is_flate = find_word(&head, &flate_kw, 0) >= 0;
+            let is_zlib = e2 > (s as usize) + 2
+                && (pdf[s as usize] & 15) == 8
+                && (((pdf[s as usize] as i32) * 256 + (pdf[(s as usize) + 1] as i32)) % 31 == 0);
+            if is_flate || is_zlib {
+                content = inflate_zlib(&pdf, s as usize);
+            } else {
+                content = slice_bytes(&pdf, s as usize, e2);
+            }
+        }
+        let mark = out.len();
+        if extract_content(&content, &mut out) {
+            streams = streams + 1;
+        } else {
+            out.truncate(mark);
+        }
+        from = e + 9;
+    }
+    if out_path.len() > 0 {
+        write_file_bytes(out_path, &out);
+        println!("bpdf: {} streams, {} bytes -> {}", streams, out.len(), out_path);
+    } else {
+        let s = String::from_utf8_lossy(out);
+        println!("{}", s);
+    }
+}
