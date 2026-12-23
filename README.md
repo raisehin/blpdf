@@ -6,6 +6,7 @@ A PDF text extractor written completely in **BuildLang 2.11.2** (`bpdf.bld`), bu
 - Own pure-BuildLang DEFLATE / zlib inflate (stored, fixed Huffman, dynamic Huffman).
 - Parses PDF content streams: `BT`/`ET`, literal `(...)`, hex `<...>`, `Tj`, `TJ`, `'`, `"`, `Td`, `TD`, `T*`, `Tm`, PDFDocEncoding / WinAnsi to UTF-8.
 - Inflates and extracts streams in parallel across CPU cores.
+- This ONLY has streaming order support. 
 
 ## Build
 
