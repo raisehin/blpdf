@@ -24,9 +24,10 @@ ACTION GetBits
      UNCHANGED <<pos, out_len, guard, done>>
 
 // get_bits(n) for length/distance extra bits (up to 5) at EOF:
-// fill(n) cannot add bytes once pos = 4, and get_bits does not check bitcnt >= n.
+// fill(n) cannot add bytes once pos = 4; get_bits now fails closed when
+// bitcnt < n, so this step requires bitcnt >= 5.
 ACTION GetBitsExtraAtEOF
-  WHEN !done && bitcnt >= 1 && bitcnt < 5 && pos = 4
+  WHEN !done && bitcnt >= 5 && bitcnt < 16 && pos = 4
   DO bitcnt' = bitcnt - 5;
      UNCHANGED <<pos, out_len, guard, done>>
 
