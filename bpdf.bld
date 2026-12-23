@@ -676,6 +676,14 @@ fn parse_lit(data: &Vec<u8>, start: usize, out: &mut Vec<u8>) -> usize {
             i = i + 1;
             if i < data.len() && data[i] == 10 { i = i + 1; }
             append_cp(out, 10);
+        } else if c >= 32 && c < 127 {
+            let run = i;
+            while i < data.len() {
+                let d = data[i];
+                if d < 32 || d >= 127 || d == 40 || d == 41 || d == 92 { break; }
+                i = i + 1;
+            }
+            out.extend_from_slice(&data[run..i]);
         } else {
             append_cp(out, c as i32);
             i = i + 1;
@@ -882,6 +890,29 @@ fn dict_skip(data: &Vec<u8>, from: usize, to: usize, skip_words: &Vec<Vec<u8>>) 
     false
 }
 
+struct StreamWork<'a> {
+    pdf: &'a Vec<u8>,
+    starts: Vec<usize>,
+    ends: Vec<usize>,
+    kinds: Vec<i32>, // 0 = skip, 1 = inflate, 2 = raw
+}
+
+fn stream_text(w: &StreamWork, i: i64) -> Vec<u8> {
+    let idx = i as usize;
+    let mut content: Vec<u8> = Vec::new();
+    let kind = w.kinds[idx];
+    if kind == 1 {
+        content = inflate_zlib(w.pdf, w.starts[idx], w.ends[idx]);
+    } else if kind == 2 {
+        content = slice_bytes(w.pdf, w.starts[idx], w.ends[idx]);
+    }
+    let mut part: Vec<u8> = Vec::new();
+    if extract_content(&content, &mut part) {
+        return part;
+    }
+    Vec::new()
+}
+
 fn main() ~ Console + FileSystem + Environment {
     let argc = args_count();
     if argc < 2 {
@@ -913,7 +944,9 @@ fn main() ~ Console + FileSystem + Environment {
     skip_words.push(mk("/Type/XObject"));
     skip_words.push(mk("/Subtype/Image"));
     let mut from: usize = 0;
-    let mut streams = 0;
+    let mut starts: Vec<usize> = Vec::new();
+    let mut ends: Vec<usize> = Vec::new();
+    let mut kinds: Vec<i32> = Vec::new();
     loop {
         let p = find_word(&pdf, &stream_kw, from);
         if p < 0 { break; }
@@ -945,25 +978,29 @@ fn main() ~ Console + FileSystem + Environment {
             if e2 > (s as usize) && pdf[e2 - 1] == 10 { e2 = e2 - 1; }
             if e2 > (s as usize) && pdf[e2 - 1] == 13 { e2 = e2 - 1; }
         }
-        let mut content: Vec<u8> = Vec::new();
+        let mut kind: i32 = 0;
         if !dict_skip(&pdf, back, p as usize, &skip_words) {
             let is_flate = find_word_r(&pdf, &flate_kw, back, p as usize) >= 0;
             let is_zlib = e2 > (s as usize) + 2
                 && (pdf[s as usize] & 15) == 8
                 && (((pdf[s as usize] as i32) * 256 + (pdf[(s as usize) + 1] as i32)) % 31 == 0);
-            if is_flate || is_zlib {
-                content = inflate_zlib(&pdf, s as usize, e2);
-            } else {
-                content = slice_bytes(&pdf, s as usize, e2);
-            }
+            if is_flate || is_zlib { kind = 1; } else { kind = 2; }
         }
-        let mark = out.len();
-        if extract_content(&content, &mut out) {
-            streams = streams + 1;
-        } else {
-            out.truncate(mark);
-        }
+        starts.push(s as usize);
+        ends.push(e2);
+        kinds.push(kind);
         from = e + 9;
+    }
+    let work = StreamWork { pdf: &pdf, starts: starts, ends: ends, kinds: kinds };
+    let parts: Vec<Vec<u8>> = par_for(work.starts.len() as i64, &work, stream_text);
+    let mut streams = 0;
+    let mut pi: usize = 0;
+    while pi < parts.len() {
+        if parts[pi].len() > 0 {
+            out.extend_from_slice(&parts[pi]);
+            streams = streams + 1;
+        }
+        pi = pi + 1;
     }
     if out_path.len() > 0 {
         write_file_bytes(out_path, &out);
