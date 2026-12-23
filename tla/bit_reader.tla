@@ -23,7 +23,7 @@ GetBits ==
   /\ guard' = guard
   /\ done' = done
 GetBitsExtraAtEOF ==
-  /\ ((((~ done) /\ (bitcnt >= 1)) /\ (bitcnt < 5)) /\ (pos = 4))
+  /\ ((((~ done) /\ (bitcnt >= 5)) /\ (bitcnt < 16)) /\ (pos = 4))
   /\ bitcnt' = (bitcnt - 5)
   /\ pos' = pos
   /\ out_len' = out_len
