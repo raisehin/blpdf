@@ -783,7 +783,11 @@ fn mk(s: str) -> Vec<u8> {
 }
 
 fn find_word(data: &Vec<u8>, w: &Vec<u8>, from: usize) -> i32 {
-    let n = data.len();
+    find_word_r(data, w, from, data.len())
+}
+
+fn find_word_r(data: &Vec<u8>, w: &Vec<u8>, from: usize, to: usize) -> i32 {
+    let n = if to < data.len() { to } else { data.len() };
     let m = w.len();
     let c0 = w[0];
     let mut i = from;
@@ -808,18 +812,18 @@ fn stream_data_start(data: &Vec<u8>, pos: usize) -> i32 {
 }
 
 // Parse `/Length N` from a stream dictionary head (nearest value wins).
-fn parse_length(head: &Vec<u8>) -> i32 {
-    let n = head.len();
-    let mut i = 0;
+fn parse_length(data: &Vec<u8>, from: usize, to: usize) -> i32 {
+    let n = if to < data.len() { to } else { data.len() };
+    let mut i = from;
     while i + 7 <= n {
-        if head[i] == 47 && head[i + 1] == 76 && head[i + 2] == 101 && head[i + 3] == 110
-            && head[i + 4] == 103 && head[i + 5] == 116 && head[i + 6] == 104 {
+        if data[i] == 47 && data[i + 1] == 76 && data[i + 2] == 101 && data[i + 3] == 110
+            && data[i + 4] == 103 && data[i + 5] == 116 && data[i + 6] == 104 {
             let mut j = i + 7;
-            while j < n && is_ws(head[j]) { j = j + 1; }
+            while j < n && is_ws(data[j]) { j = j + 1; }
             let st = j;
             let mut v: i32 = 0;
-            while j < n && head[j] >= 48 && head[j] <= 57 {
-                if v < 100000000 { v = v * 10 + (head[j] - 48) as i32; }
+            while j < n && data[j] >= 48 && data[j] <= 57 {
+                if v < 100000000 { v = v * 10 + (data[j] - 48) as i32; }
                 j = j + 1;
             }
             if j > st { return v; }
@@ -846,10 +850,10 @@ fn endstream_at(data: &Vec<u8>, at: usize) -> i32 {
 }
 
 // Skip streams that are images, fonts, CMaps, metadata, or compressed object streams.
-fn dict_skip(head: &Vec<u8>, skip_words: &Vec<Vec<u8>>) -> bool {
+fn dict_skip(data: &Vec<u8>, from: usize, to: usize, skip_words: &Vec<Vec<u8>>) -> bool {
     let mut k = 0;
     while k < skip_words.len() {
-        if find_word(head, &skip_words[k], 0) >= 0 { return true; }
+        if find_word_r(data, &skip_words[k], from, to) >= 0 { return true; }
         k = k + 1;
     }
     false
@@ -867,7 +871,7 @@ fn main() ~ Console + FileSystem + Environment {
         out_path = args_get(3);
     }
     let pdf = read_file_bytes(path);
-    let mut out: Vec<u8> = Vec::new();
+    let mut out: Vec<u8> = Vec::with_capacity(262144);
     let stream_kw = mk("stream");
     let end_kw = mk("endstream");
     let flate_kw = mk("FlateDecode");
@@ -893,11 +897,10 @@ fn main() ~ Console + FileSystem + Environment {
         let s = stream_data_start(&pdf, p as usize);
         if s < 0 { from = (p as usize) + 6; continue; }
         let back = if (p as usize) > 600 { (p as usize) - 600 } else { 0 };
-        let head = slice_bytes(&pdf, back, p as usize);
         let mut e2: usize = 0;
         let mut e: usize = 0;
         let mut found = false;
-        let ln = parse_length(&head);
+        let ln = parse_length(&pdf, back, p as usize);
         if ln >= 0 {
             let cand = (s as usize) + (ln as usize);
             if cand <= pdf.len() {
@@ -918,8 +921,8 @@ fn main() ~ Console + FileSystem + Environment {
             if e2 > (s as usize) && pdf[e2 - 1] == 13 { e2 = e2 - 1; }
         }
         let mut content: Vec<u8> = Vec::new();
-        if !dict_skip(&head, &skip_words) {
-            let is_flate = find_word(&head, &flate_kw, 0) >= 0;
+        if !dict_skip(&pdf, back, p as usize, &skip_words) {
+            let is_flate = find_word_r(&pdf, &flate_kw, back, p as usize) >= 0;
             let is_zlib = e2 > (s as usize) + 2
                 && (pdf[s as usize] & 15) == 8
                 && (((pdf[s as usize] as i32) * 256 + (pdf[(s as usize) + 1] as i32)) % 31 == 0);
