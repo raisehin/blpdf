@@ -1,0 +1,53 @@
+// Model of parse_lit in bpdf_core.bld (lines 82-134): nested (...) depth,
+// escapes (\n, \ddd octal, \CRLF, trailing backslash at EOF).
+MODEL BpdfParseLit
+
+VARIABLES
+  i: 0..6
+  depth: 0..3
+  out_len: 0..6
+
+INIT
+  i = 0; depth = 1; out_len = 0
+
+ACTION PlainChar
+  WHEN i < 6 && depth > 0
+  DO i' = i + 1; out_len' = out_len + 1; UNCHANGED <<depth>>
+
+ACTION OpenParen
+  WHEN i < 6 && depth > 0 && depth < 3
+  DO i' = i + 1; depth' = depth + 1; out_len' = out_len + 1
+
+ACTION CloseParen
+  WHEN i < 6 && depth > 0
+  DO i' = i + 1; depth' = depth - 1;
+     out_len' = out_len + (IF depth > 1 THEN 1 ELSE 0)
+
+ACTION SimpleEscape
+  WHEN i < 5 && depth > 0
+  DO i' = i + 2; out_len' = out_len + 1; UNCHANGED <<depth>>
+
+ACTION OctalEscape
+  WHEN i < 3 && depth > 0
+  DO i' = i + 4; out_len' = out_len + 1; UNCHANGED <<depth>>
+
+ACTION LineContinuation
+  WHEN i < 4 && depth > 0
+  DO i' = i + 3; UNCHANGED <<depth, out_len>>
+
+ACTION BackslashAtEOF
+  WHEN i = 5 && depth > 0
+  DO i' = 6; UNCHANGED <<depth, out_len>>
+
+INVARIANT DepthNonNegative
+  depth >= 0
+
+ALWAYS MonotonePos
+  before.i <= i
+
+FAIR PlainChar
+FAIR CloseParen
+FAIR BackslashAtEOF
+
+EVENTUALLY Finishes
+  depth = 0 || i = 6
