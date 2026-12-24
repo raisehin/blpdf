@@ -1,0 +1,366 @@
+// Content stream interpreter with font decoding, form XObjects, and marked content.
+// Pure per-page job (no effects) so it can run under par_for across CPU cores.
+
+struct FontRef {
+    name: Vec<u8>,
+    idx: i64,
+}
+
+struct XObjPair {
+    name: Vec<u8>,
+    data: Vec<u8>,
+    fonts: Vec<FontRef>,
+}
+
+struct JobsCtx<'a> {
+    contents: &'a Vec<Vec<u8>>,
+    fonts: &'a Vec<Vec<FontRef>>,
+    xobjs: &'a Vec<Vec<XObjPair>>,
+    font_table: &'a Vec<Font>,
+    tables: &'a Tables,
+    want_mcid: bool,
+}
+
+struct PageJob<'a> {
+    content: &'a Vec<u8>,
+    fonts: &'a Vec<FontRef>,
+    xobjs: &'a Vec<XObjPair>,
+    font_table: &'a Vec<Font>,
+    tables: &'a Tables,
+    want_mcid: bool,
+}
+
+struct Interp<'a> {
+    job: &'a PageJob<'a>,
+    text: Vec<u8>,
+    mcid_text: Vec<Vec<u8>>,
+    mcid_stack: Vec<i64>,
+    cur_font: i64,
+    font_size: f64,
+}
+
+fn new_interp(job: &PageJob) -> Interp {
+    let mut i = 0;
+    let mut mt: Vec<Vec<u8>> = Vec::new();
+    if job.want_mcid {
+        while i < 4096 { mt.push(Vec::new()); i = i + 1; }
+    }
+    return Interp {
+        job: job, text: Vec::new(), mcid_text: mt, mcid_stack: Vec::new(),
+        cur_font: -1, font_size: 12.0,
+    };
+}
+
+fn current_mcid(it: &Interp) -> i64 {
+    let mut i = it.mcid_stack.len();
+    while i > 0 {
+        i = i - 1;
+        if it.mcid_stack[i] >= 0 { return it.mcid_stack[i]; }
+    }
+    return -1;
+}
+
+fn emit_text(it: &mut Interp, data: &Vec<u8>) {
+    if data.len() == 0 { return; }
+    it.text.extend_from_slice(data);
+    if it.job.want_mcid {
+        let m = current_mcid(it);
+        if m >= 0 && m < (it.mcid_text.len() as i64) {
+            it.mcid_text[m as usize].extend_from_slice(data);
+        }
+    }
+}
+
+fn emit_byte(it: &mut Interp, b: u8) {
+    it.text.push(b);
+    if it.job.want_mcid {
+        let m = current_mcid(it);
+        if m >= 0 && m < (it.mcid_text.len() as i64) { it.mcid_text[m as usize].push(b); }
+    }
+}
+
+fn name_eq(a: &Vec<u8>, b: &Vec<u8>) -> bool {
+    if a.len() != b.len() { return false; }
+    let mut k = 0;
+    while k < a.len() { if a[k] != b[k] { return false; } k = k + 1; }
+    return true;
+}
+
+fn select_font(it: &mut Interp, name: &Vec<u8>) {
+    let mut i = 0;
+    while i < it.job.fonts.len() {
+        if name_eq(&it.job.fonts[i].name, name) {
+            it.cur_font = it.job.fonts[i].idx;
+            return;
+        }
+        i = i + 1;
+    }
+}
+
+fn decode_into(it: &Interp, raw: &Vec<u8>, out: &mut Vec<u8>) {
+    out.clear();
+    if it.cur_font < 0 { out.extend_from_slice(raw); }
+    else { decode_font_bytes(it.job.tables, &it.job.font_table[it.cur_font as usize], raw, out); }
+}
+
+// Read a decimal number token directly into i64 and f64.
+fn token_number(data: &Vec<u8>, start: usize, end: usize, out_i: &mut i64, out_f: &mut f64) {
+    let mut iv: i64 = 0;
+    let mut fv: f64 = 0.0;
+    let mut div: f64 = 1.0;
+    let mut neg = false;
+    let mut dot = false;
+    let mut k = start;
+    if k < end && data[k] == 45 { neg = true; k = k + 1; }
+    else if k < end && data[k] == 43 { k = k + 1; }
+    while k < end {
+        let c = data[k];
+        if c == 46 { dot = true; }
+        else if c >= 48 && c <= 57 {
+            let d = (c - 48) as i64;
+            if dot { fv = fv + (d as f64) / div; div = div * 10.0; }
+            else { iv = iv * 10 + d; }
+        }
+        k = k + 1;
+    }
+    if neg { iv = -iv; fv = -fv; }
+    *out_i = iv;
+    *out_f = fv + (iv as f64);
+}
+
+fn read_pdf_string(data: &Vec<u8>, start: usize, out: &mut Vec<u8>) -> usize {
+    out.clear();
+    let mut depth = 1;
+    let mut i = start + 1;
+    while i < data.len() && depth > 0 {
+        let c = data[i];
+        if c == 92 {
+            i = i + 1;
+            if i >= data.len() { break; }
+            let e = data[i];
+            if e == 110 { out.push(10); i = i + 1; }
+            else if e == 114 { out.push(13); i = i + 1; }
+            else if e == 116 { out.push(9); i = i + 1; }
+            else if e == 98 { out.push(8); i = i + 1; }
+            else if e == 102 { out.push(12); i = i + 1; }
+            else if e == 13 { i = i + 1; if i < data.len() && data[i] == 10 { i = i + 1; } }
+            else if e == 10 { i = i + 1; }
+            else if e >= 48 && e <= 55 {
+                let mut v = 0;
+                let mut k = 0;
+                while k < 3 && i < data.len() && data[i] >= 48 && data[i] <= 55 {
+                    v = v * 8 + (data[i] - 48) as i32;
+                    i = i + 1;
+                    k = k + 1;
+                }
+                out.push((v & 255) as u8);
+            } else { out.push(e); i = i + 1; }
+        } else if c == 40 {
+            depth = depth + 1;
+            out.push(40);
+            i = i + 1;
+        } else if c == 41 {
+            depth = depth - 1;
+            if depth > 0 { out.push(41); }
+            i = i + 1;
+        } else { out.push(c); i = i + 1; }
+    }
+    return i;
+}
+
+fn read_pdf_hex(data: &Vec<u8>, start: usize, out: &mut Vec<u8>) -> usize {
+    out.clear();
+    let mut hi: i32 = -1;
+    let mut i = start + 1;
+    while i < data.len() && data[i] != 62 {
+        let v = hex_val(data[i]);
+        if v >= 0 {
+            if hi < 0 { hi = v; }
+            else { out.push(((hi * 16) + v) as u8); hi = -1; }
+        }
+        i = i + 1;
+    }
+    if hi >= 0 { out.push((hi * 16) as u8); }
+    if i < data.len() { i = i + 1; }
+    return i;
+}
+
+fn read_pdf_name(data: &Vec<u8>, start: usize, out: &mut Vec<u8>) -> usize {
+    out.clear();
+    let mut i = start + 1;
+    while i < data.len() && !is_ws(data[i]) && !is_delim(data[i]) {
+        out.push(data[i]);
+        i = i + 1;
+    }
+    return i;
+}
+
+fn interp_data(it: &mut Interp, data: &Vec<u8>, depth: i32) {
+    if depth > 10 { return; }
+    let mut str_val: Vec<u8> = Vec::new();
+    let mut name_val: Vec<u8> = Vec::new();
+    let mut num0: i64 = 0;
+    let mut fval1: f64 = 0.0;
+    let mut bdc_mcid: i64 = -1;
+    let mut has_str = false;
+    let mut has_name = false;
+    let mut arr_kind: Vec<i32> = Vec::new();
+    let mut arr_str: Vec<Vec<u8>> = Vec::new();
+    let mut arr_num: Vec<i64> = Vec::new();
+    let mut dec_buf: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        let c = data[i];
+        if is_ws(c) { i = i + 1; continue; }
+        if c == 37 { while i < data.len() && data[i] != 10 && data[i] != 13 { i = i + 1; } continue; }
+        if c == 40 {
+            i = read_pdf_string(data, i, &mut str_val);
+            has_str = true;
+            continue;
+        }
+        if c == 60 {
+            if i + 1 < data.len() && data[i + 1] == 60 {
+                i = i + 2;
+                let mut d = 1;
+                while i < data.len() && d > 0 {
+                    if i + 1 < data.len() && data[i] == 60 && data[i + 1] == 60 { d = d + 1; i = i + 2; }
+                    else if i + 1 < data.len() && data[i] == 62 && data[i + 1] == 62 { d = d - 1; i = i + 2; }
+                    else if data[i] == 40 { i = read_pdf_string(data, i, &mut str_val); }
+                    else if data[i] == 47 && i + 1 < data.len() && (is_ws(data[i - 1]) || is_delim(data[i - 1])) {
+                        i = read_pdf_name(data, i, &mut name_val);
+                        if eq_name(&name_val, "MCID") {
+                            let p = skip_ws(data, i, data.len());
+                            let mut q = p;
+                            while q < data.len() && data[q] >= 48 && data[q] <= 57 { q = q + 1; }
+                            if q > p { token_number(data, p, q, &mut bdc_mcid, &mut fval1); }
+                        }
+                    } else { i = i + 1; }
+                }
+                continue;
+            }
+            i = read_pdf_hex(data, i, &mut str_val);
+            has_str = true;
+            continue;
+        }
+        if c == 47 {
+            i = read_pdf_name(data, i, &mut name_val);
+            has_name = true;
+            continue;
+        }
+        if c == 91 {
+            arr_kind = Vec::new();
+            arr_str = Vec::new();
+            arr_num = Vec::new();
+            i = skip_ws(data, i + 1, data.len());
+            while i < data.len() && data[i] != 93 {
+                if data[i] == 40 {
+                    let mut s: Vec<u8> = Vec::new();
+                    i = read_pdf_string(data, i, &mut s);
+                    arr_kind.push(0);
+                    arr_str.push(s);
+                    arr_num.push(0);
+                } else if data[i] == 60 {
+                    let mut s: Vec<u8> = Vec::new();
+                    i = read_pdf_hex(data, i, &mut s);
+                    arr_kind.push(0);
+                    arr_str.push(s);
+                    arr_num.push(0);
+                } else if data[i] == 47 {
+                    let mut s: Vec<u8> = Vec::new();
+                    i = read_pdf_name(data, i, &mut s);
+                    arr_kind.push(2);
+                    arr_str.push(s);
+                    arr_num.push(0);
+                } else {
+                    let start = i;
+                    while i < data.len() && !is_ws(data[i]) && !is_delim(data[i]) { i = i + 1; }
+                    if i > start {
+                        arr_kind.push(1);
+                        arr_str.push(Vec::new());
+                        let mut ni: i64 = 0;
+                        let mut nf: f64 = 0.0;
+                        token_number(data, start, i, &mut ni, &mut nf);
+                        arr_num.push(ni);
+                    } else { i = i + 1; }
+                }
+                i = skip_ws(data, i, data.len());
+            }
+            if i < data.len() { i = i + 1; }
+            continue;
+        }
+        if is_delim(c) { i = i + 1; continue; }
+        let start = i;
+        while i < data.len() && !is_ws(data[i]) && !is_delim(data[i]) { i = i + 1; }
+        let len = i - start;
+        if len == 0 { i = i + 1; continue; }
+        if (data[start] >= 48 && data[start] <= 57) || data[start] == 45 || data[start] == 43 || data[start] == 46 {
+            token_number(data, start, i, &mut num0, &mut fval1);
+            continue;
+        }
+        if len == 2 && data[start] == 84 && data[start + 1] == 106 { // Tj
+            if has_str { decode_into(it, &str_val, &mut dec_buf); emit_text(it, &dec_buf); }
+        } else if len == 2 && data[start] == 84 && data[start + 1] == 74 { // TJ
+            let mut j = 0;
+            while j < arr_kind.len() {
+                if arr_kind[j] == 0 {
+                    decode_into(it, &arr_str[j], &mut dec_buf);
+                    emit_text(it, &dec_buf);
+                } else if arr_kind[j] == 1 && arr_num[j] < -180 {
+                    emit_byte(it, 32);
+                }
+                j = j + 1;
+            }
+        } else if len == 1 && data[start] == 39 { // '
+            emit_byte(it, 10);
+            if has_str { decode_into(it, &str_val, &mut dec_buf); emit_text(it, &dec_buf); }
+        } else if len == 1 && data[start] == 34 { // "
+            emit_byte(it, 10);
+            if has_str { decode_into(it, &str_val, &mut dec_buf); emit_text(it, &dec_buf); }
+        } else if (len == 2 && data[start] == 84 && (data[start + 1] == 100 || data[start + 1] == 68
+                || data[start + 1] == 42 || data[start + 1] == 109))
+            || (len == 2 && data[start] == 69 && data[start + 1] == 84) {
+            emit_byte(it, 10);
+        } else if len == 2 && data[start] == 84 && data[start + 1] == 102 { // Tf
+            if has_name { select_font(it, &name_val); }
+            it.font_size = fval1;
+        } else if len == 3 && data[start] == 66 && data[start + 1] == 68 && data[start + 2] == 67 { // BDC
+            if bdc_mcid >= 0 { it.mcid_stack.push(bdc_mcid); }
+            else { it.mcid_stack.push(-1); }
+            bdc_mcid = -1;
+        } else if len == 3 && data[start] == 66 && data[start + 1] == 77 && data[start + 2] == 67 { // BMC
+            it.mcid_stack.push(-1);
+        } else if len == 3 && data[start] == 69 && data[start + 1] == 77 && data[start + 2] == 67 { // EMC
+            if it.mcid_stack.len() > 0 { it.mcid_stack.pop(); }
+        } else if len == 2 && data[start] == 68 && data[start + 1] == 111 { // Do
+            if has_name {
+                let mut j = 0;
+                while j < it.job.xobjs.len() {
+                    if name_eq(&it.job.xobjs[j].name, &name_val) {
+                        interp_data(it, &it.job.xobjs[j].data, depth + 1);
+                        break;
+                    }
+                    j = j + 1;
+                }
+            }
+        }
+        has_str = false;
+        has_name = false;
+    }
+}
+
+struct PageResult {
+    text: Vec<u8>,
+    mcids: Vec<Vec<u8>>,
+}
+
+fn interp_page(ctx: &JobsCtx, idx: i64) -> PageResult {
+    let i = idx as usize;
+    let job = PageJob {
+        content: &ctx.contents[i], fonts: &ctx.fonts[i], xobjs: &ctx.xobjs[i],
+        font_table: ctx.font_table,
+        tables: ctx.tables, want_mcid: ctx.want_mcid,
+    };
+    let mut it = new_interp(&job);
+    interp_data(&mut it, job.content, 0);
+    return PageResult { text: it.text, mcids: it.mcid_text };
+}

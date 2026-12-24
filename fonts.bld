@@ -1,0 +1,853 @@
+// Font encodings: WinAnsi, MacRoman, Standard, PDFDocEncoding, ToUnicode CMap,
+// /Differences + Adobe Glyph List, Type0/CID pre-defined CMaps, CFF glyph names.
+
+fn append_utf8(out: &mut Vec<u8>, v: i64) {
+    if v < 32 {
+        if v == 9 || v == 10 || v == 13 { out.push(32 as u8); }
+        return;
+    }
+    if v < 128 { out.push(v as u8); return; }
+    if v < 2048 {
+        out.push((192 | (v >> 6)) as u8);
+        out.push((128 | (v & 63)) as u8);
+    } else if v < 65536 {
+        out.push((224 | (v >> 12)) as u8);
+        out.push((128 | ((v >> 6) & 63)) as u8);
+        out.push((128 | (v & 63)) as u8);
+    } else {
+        out.push((240 | (v >> 18)) as u8);
+        out.push((128 | ((v >> 12) & 63)) as u8);
+        out.push((128 | ((v >> 6) & 63)) as u8);
+        out.push((128 | (v & 63)) as u8);
+    }
+}
+
+fn win_ansi(c: i32) -> i64 {
+    if c < 128 { c as i64 }
+    else if c <= 159 { cp1252(c) as i64 }
+    else { c as i64 }
+}
+
+fn mac_roman(c: i32) -> i64 {
+    if c < 128 { return c as i64; }
+    if c == 178 { return 0x00A9; }
+    if c == 179 { return 0x00AE; }
+    if c == 180 { return 0x2122; }
+    if c == 189 { return 0x00A3; }
+    if c == 190 { return 0x00A5; }
+    if c == 199 { return 0x2020; }
+    if c == 200 { return 0x2021; }
+    if c == 202 { return 0x2026; }
+    if c == 203 { return 0x2022; }
+    if c == 204 { return 0x2013; }
+    if c == 205 { return 0x2014; }
+    if c == 206 { return 0x201C; }
+    if c == 207 { return 0x201D; }
+    if c == 208 { return 0x2018; }
+    if c == 209 { return 0x2019; }
+    if c == 210 { return 0x00A1; }
+    if c == 213 { return 0x00BF; }
+    if c == 214 { return 0x00AB; }
+    if c == 215 { return 0x00BB; }
+    if c == 216 { return 0x00A7; }
+    if c == 217 { return 0x2022; }
+    if c == 219 { return 0x00B0; }
+    if c == 220 { return 0x00A8; }
+    if c == 221 { return 0x2260; }
+    if c == 222 { return 0x00C6; }
+    if c == 223 { return 0x00D8; }
+    if c == 224 { return 0x221E; }
+    if c == 225 { return 0x00B1; }
+    if c == 226 { return 0x2264; }
+    if c == 227 { return 0x2265; }
+    if c == 228 { return 0x00A5; }
+    if c == 229 { return 0x00B5; }
+    if c == 230 { return 0x02C6; }
+    if c == 231 { return 0x02DC; }
+    if c == 232 { return 0x00AF; }
+    if c == 233 { return 0x02D8; }
+    if c == 234 { return 0x02D9; }
+    if c == 235 { return 0x02DA; }
+    if c == 236 { return 0x00B8; }
+    if c == 237 { return 0x02DD; }
+    if c == 238 { return 0x02DB; }
+    if c == 239 { return 0x02C7; }
+    if c == 241 { return 0x00AA; }
+    if c == 242 { return 0x00BA; }
+    if c == 243 { return 0x00A6; }
+    if c == 245 { return 0x00AC; }
+    if c == 246 { return 0x221A; }
+    if c == 248 { return 0x0192; }
+    if c == 249 { return 0x2248; }
+    if c == 250 { return 0x2206; }
+    if c == 251 { return 0x00AB; }
+    if c == 252 { return 0x00BB; }
+    if c == 253 { return 0x2026; }
+    if c == 254 { return 0x00A0; }
+    if c == 128 { return 0x00C4; }
+    if c == 129 { return 0x00C5; }
+    if c == 130 { return 0x00C7; }
+    if c == 131 { return 0x00C9; }
+    if c == 132 { return 0x00D1; }
+    if c == 133 { return 0x00D6; }
+    if c == 134 { return 0x00DC; }
+    if c == 135 { return 0x00E1; }
+    if c == 136 { return 0x00E0; }
+    if c == 137 { return 0x00E2; }
+    if c == 138 { return 0x00E4; }
+    if c == 139 { return 0x00E3; }
+    if c == 140 { return 0x00E5; }
+    if c == 141 { return 0x00E7; }
+    if c == 142 { return 0x00E9; }
+    if c == 143 { return 0x00E8; }
+    if c == 144 { return 0x00EA; }
+    if c == 145 { return 0x00EB; }
+    if c == 146 { return 0x00ED; }
+    if c == 147 { return 0x00EC; }
+    if c == 148 { return 0x00EE; }
+    if c == 149 { return 0x00EF; }
+    if c == 150 { return 0x00F1; }
+    if c == 151 { return 0x00F3; }
+    if c == 152 { return 0x00F2; }
+    if c == 153 { return 0x00F4; }
+    if c == 154 { return 0x00F6; }
+    if c == 155 { return 0x00F5; }
+    if c == 156 { return 0x00FA; }
+    if c == 157 { return 0x00F9; }
+    if c == 158 { return 0x00FB; }
+    if c == 159 { return 0x00FC; }
+    if c == 161 { return 0x00A0; }
+    if c == 165 { return 0x00C6; }
+    if c == 166 { return 0x00D8; }
+    if c == 167 { return 0x00E6; }
+    if c == 168 { return 0x00F8; }
+    if c == 169 { return 0x00BF; }
+    if c == 170 { return 0x00A1; }
+    if c == 171 { return 0x00AA; }
+    if c == 172 { return 0x00BA; }
+    if c == 173 { return 0x00A6; }
+    if c == 174 { return 0x00AC; }
+    if c == 175 { return 0x00A7; }
+    if c == 176 { return 0x00AB; }
+    if c == 177 { return 0x00BB; }
+    if c == 181 { return 0x00B5; }
+    if c == 182 { return 0x02C6; }
+    if c == 183 { return 0x02DC; }
+    if c == 184 { return 0x00AF; }
+    if c == 185 { return 0x02D8; }
+    if c == 186 { return 0x02D9; }
+    if c == 187 { return 0x02DA; }
+    if c == 188 { return 0x00B8; }
+    if c == 190 { return 0x02DD; }
+    if c == 191 { return 0x02DB; }
+    if c == 192 { return 0x02C7; }
+    if c == 193 { return 0x00B0; }
+    if c == 194 { return 0x221E; }
+    if c == 195 { return 0x00B1; }
+    if c == 196 { return 0x2264; }
+    if c == 197 { return 0x2265; }
+    if c == 198 { return 0x00A5; }
+    if c == 199 { return 0x00B4; }
+    if c == 200 { return 0x00A8; }
+    if c == 201 { return 0x2260; }
+    if c == 202 { return 0x00C6; }
+    if c == 203 { return 0x00D8; }
+    if c == 204 { return 0x221E; }
+    if c == 205 { return 0x00B1; }
+    if c == 206 { return 0x2264; }
+    if c == 207 { return 0x2265; }
+    if c == 208 { return 0x00A5; }
+    if c == 209 { return 0x00B5; }
+    if c == 241 { return 0x00AA; }
+    if c == 242 { return 0x00BA; }
+    if c == 245 { return 0x00AC; }
+    if c == 246 { return 0x221A; }
+    if c == 248 { return 0x0192; }
+    if c == 249 { return 0x2248; }
+    if c == 250 { return 0x2206; }
+    if c == 251 { return 0x00AB; }
+    if c == 252 { return 0x00BB; }
+    if c == 253 { return 0x2026; }
+    if c == 254 { return 0x00A0; }
+    return 32;
+}
+
+fn pdf_doc(c: i32) -> i64 {
+    if c >= 24 && c <= 31 {
+        if c == 24 { return 0x02D8; }
+        if c == 25 { return 0x02C7; }
+        if c == 26 { return 0x02C6; }
+        if c == 27 { return 0x02D9; }
+        if c == 28 { return 0x02DD; }
+        if c == 29 { return 0x02DB; }
+        if c == 30 { return 0x02DA; }
+        return 0x02DC;
+    }
+    return win_ansi(c);
+}
+
+fn standard_enc(c: i32) -> i64 {
+    if c < 32 || c == 127 { return 32; }
+    if c < 128 { return c as i64; }
+    if c == 161 { return 0x00A1; }
+    if c == 162 { return 0x00A2; }
+    if c == 163 { return 0x00A3; }
+    if c == 164 { return 0x2044; }
+    if c == 165 { return 0x00A5; }
+    if c == 166 { return 0x0192; }
+    if c == 167 { return 0x00A7; }
+    if c == 168 { return 0x00A4; }
+    if c == 169 { return 0x0027; }
+    if c == 170 { return 0x201C; }
+    if c == 171 { return 0x00AB; }
+    if c == 172 { return 0x2039; }
+    if c == 173 { return 0x203A; }
+    if c == 174 { return 0xFB01; }
+    if c == 175 { return 0xFB02; }
+    if c == 177 { return 0x2013; }
+    if c == 178 { return 0x2020; }
+    if c == 179 { return 0x2021; }
+    if c == 180 { return 0x00B7; }
+    if c == 182 { return 0x201A; }
+    if c == 183 { return 0x201E; }
+    if c == 184 { return 0x201D; }
+    if c == 185 { return 0x2022; }
+    if c == 186 { return 0x2026; }
+    if c == 187 { return 0x2030; }
+    if c == 188 { return 0x00C6; }
+    if c == 189 { return 0x00A8; }
+    if c == 190 { return 0x00B4; }
+    if c == 191 { return 0x00D8; }
+    if c == 192 { return 0x2018; }
+    if c == 193 { return 0x2019; }
+    if c == 194 { return 0x00C0; }
+    if c == 195 { return 0x00C1; }
+    if c == 196 { return 0x00C2; }
+    if c == 197 { return 0x00C3; }
+    if c == 198 { return 0x00C4; }
+    if c == 199 { return 0x00C5; }
+    if c == 200 { return 0x00C7; }
+    if c == 201 { return 0x00C9; }
+    if c == 202 { return 0x00CA; }
+    if c == 203 { return 0x00CB; }
+    if c == 204 { return 0x00CC; }
+    if c == 205 { return 0x00CD; }
+    if c == 206 { return 0x00CE; }
+    if c == 207 { return 0x00CF; }
+    if c == 208 { return 0x00D0; }
+    if c == 209 { return 0x00D1; }
+    if c == 210 { return 0x00D2; }
+    if c == 211 { return 0x00D3; }
+    if c == 212 { return 0x00D4; }
+    if c == 213 { return 0x00D5; }
+    if c == 214 { return 0x00D6; }
+    if c == 215 { return 0x00D9; }
+    if c == 216 { return 0x00DA; }
+    if c == 217 { return 0x00DB; }
+    if c == 218 { return 0x00DC; }
+    if c == 219 { return 0x00DD; }
+    if c == 220 { return 0x00DE; }
+    if c == 221 { return 0x00B4; }
+    if c == 222 { return 0x00A8; }
+    if c == 225 { return 0x00E0; }
+    if c == 226 { return 0x00E1; }
+    if c == 227 { return 0x00E2; }
+    if c == 228 { return 0x00E3; }
+    if c == 229 { return 0x00E4; }
+    if c == 230 { return 0x00E5; }
+    if c == 231 { return 0x00E7; }
+    if c == 232 { return 0x00E9; }
+    if c == 233 { return 0x00EA; }
+    if c == 234 { return 0x00EB; }
+    if c == 235 { return 0x00EC; }
+    if c == 236 { return 0x00ED; }
+    if c == 237 { return 0x00EE; }
+    if c == 238 { return 0x00EF; }
+    if c == 239 { return 0x00F0; }
+    if c == 240 { return 0x00F1; }
+    if c == 241 { return 0x00F2; }
+    if c == 242 { return 0x00F3; }
+    if c == 243 { return 0x00F4; }
+    if c == 244 { return 0x00F5; }
+    if c == 245 { return 0x00F6; }
+    if c == 246 { return 0x00F8; }
+    if c == 247 { return 0x00F9; }
+    if c == 248 { return 0x00FA; }
+    if c == 249 { return 0x00FB; }
+    if c == 250 { return 0x00FC; }
+    if c == 251 { return 0x00FD; }
+    if c == 252 { return 0x00FE; }
+    if c == 253 { return 0x00FF; }
+    if c == 254 { return 0x0178; }
+    return 32;
+}
+
+fn base_codepoint(enc: i32, c: i32) -> i64 {
+    if enc == 1 { mac_roman(c) }
+    else if enc == 2 { standard_enc(c) }
+    else if enc == 3 { pdf_doc(c) }
+    else { win_ansi(c) }
+}
+
+fn eqb(a: &Vec<u8>, s: str) -> bool {
+    return eq_name(a, s);
+}
+
+struct CMapItem {
+    src: i64,
+    end: i64,
+    dst: i64,
+    dst_str: Vec<u8>,
+    is_range: bool,
+}
+
+struct CMapItemEmpty {
+    x: i64,
+}
+
+fn cmap_item(src: i64, end: i64, dst: i64, s: Vec<u8>, is_range: bool) -> CMapItem {
+    return CMapItem { src: src, end: end, dst: dst, dst_str: s, is_range: is_range };
+}
+
+struct Font {
+    base_enc: i32,
+    cmap: Vec<CMapItem>,
+    map1: Vec<i64>,
+    multi1: Vec<Vec<u8>>,
+    is_cid: bool,
+    bpc: i32,
+    direct: bool, // cmap already maps to Unicode (ToUnicode)
+    glyph_names: Vec<Vec<u8>>,
+}
+
+fn def_font() -> Font {
+    let mut m1: Vec<i64> = Vec::new();
+    let mut mm: Vec<Vec<u8>> = Vec::new();
+    let mut k = 0;
+    while k < 256 {
+        m1.push(-1);
+        mm.push(Vec::new());
+        k = k + 1;
+    }
+    return Font {
+        base_enc: 0, cmap: Vec::new(), map1: m1, multi1: mm,
+        is_cid: false, bpc: 1, direct: false, glyph_names: Vec::new(),
+    };
+}
+
+fn set_map1(font: &mut Font, src: i64, end: i64, dst: i64, dst_str: Vec<u8>) {
+    let mut c = src;
+    if c < 0 { c = 0; }
+    if end > 255 { end = 255; }
+    while c <= end {
+        let idx = c as usize;
+        font.map1[idx] = dst + (c - src);
+        if dst_str.len() > 0 { font.multi1[idx] = dst_str; }
+        c = c + 1;
+    }
+}
+
+// Parse a hex token <...> at or after i; returns value bytes and next index.
+fn next_hex_token(data: &Vec<u8>, i: usize, limit: usize) -> ParsedVal {
+    let mut j = i;
+    while j < limit && data[j] != 60 && data[j] != 91 && data[j] != 93 { j = j + 1; }
+    if j >= limit || data[j] != 60 { return fail_val(j); }
+    let hv = parse_pdf_hex_string(data, j, limit);
+    return ok_val(hv.obj, hv.next);
+}
+
+fn utf16be_to_utf8(bytes: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        let hi = ((bytes[i] as i64) << 8) | (bytes[i + 1] as i64);
+        i = i + 2;
+        if hi >= 0xD800 && hi <= 0xDBFF && i + 1 < bytes.len() {
+            let lo = ((bytes[i] as i64) << 8) | (bytes[i + 1] as i64);
+            if lo >= 0xDC00 && lo <= 0xDFFF {
+                append_utf8(&mut out, 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00));
+                i = i + 2;
+                continue;
+            }
+            append_utf8(&mut out, 0xFFFD);
+        } else if hi >= 0xDC00 && hi <= 0xDFFF {
+            append_utf8(&mut out, 0xFFFD);
+        } else {
+            append_utf8(&mut out, hi);
+        }
+    }
+    if i < bytes.len() { append_utf8(&mut out, bytes[i] as i64); }
+    return out;
+}
+
+fn hex_to_i64(bytes: &Vec<u8>) -> i64 {
+    let mut v: i64 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        v = (v * 256) + (bytes[i] as i64);
+        i = i + 1;
+    }
+    return v;
+}
+
+// Parse ToUnicode / CMap bfchar and bfrange sections. `direct` = maps to Unicode text.
+fn parse_cmap(data: &Vec<u8>, font: &mut Font, direct: bool) {
+    let mut i = 0;
+    let w = mk("beginbfchar");
+    let wr = mk("beginbfrange");
+    let csp = mk("begincodespacerange");
+    let endtag = mk("end");
+    while i < data.len() {
+        let p1 = find_word(data, &w, i);
+        let p2 = find_word(data, &wr, i);
+        let p3 = find_word(data, &csp, i);
+        let mut kind = 0;
+        let mut p = p1;
+        if p2 >= 0 && (p < 0 || p2 < p) { p = p2; kind = 1; }
+        if p3 >= 0 && (p < 0 || p3 < p) { p = p3; kind = 2; }
+        if p < 0 { break; }
+        let taglen = if kind == 0 { 12 } else if kind == 1 { 13 } else { 19 };
+        let mut j = (p as usize) + taglen;
+        let endp = find_word(data, &mk(if kind == 0 { "endbfchar" } else if kind == 1 { "endbfrange" } else { "endcodespacerange" }), j);
+        let lim = if endp >= 0 { endp as usize } else { data.len() };
+        if kind == 2 {
+            let tok = next_hex_token(data, j, lim);
+            if tok.ok && tok.obj.sval.len() == 2 { font.bpc = tok.obj.sval.len() as i32; }
+            j = lim;
+        } else if kind == 0 {
+            while j < lim {
+                let a = next_hex_token(data, j, lim);
+                if !a.ok { break; }
+                let b = next_hex_token(data, a.next, lim);
+                if !b.ok { break; }
+                let src = hex_to_i64(&a.obj.sval);
+                let mut dst_str: Vec<u8> = Vec::new();
+                if direct { dst_str = utf16be_to_utf8(&b.obj.sval); }
+                if src <= 255 { set_map1(font, src, src, hex_to_i64(&b.obj.sval), dst_str); }
+                font.cmap.push(cmap_item(src, src, hex_to_i64(&b.obj.sval), Vec::new(), false));
+                if a.obj.sval.len() == 2 { font.is_cid = true; }
+                j = b.next;
+            }
+        } else {
+            while j < lim {
+                let a = next_hex_token(data, j, lim);
+                if !a.ok { break; }
+                let b = next_hex_token(data, a.next, lim);
+                if !b.ok { break; }
+                let s = hex_to_i64(&a.obj.sval);
+                let e = hex_to_i64(&b.obj.sval);
+                let c = next_hex_token(data, b.next, lim);
+                if !c.ok { break; }
+                let ak = skip_ws(data, b.next, lim);
+                let is_arr = ak < lim && data[ak] == 91;
+                if is_arr { // '[' array form
+                    let mut k = skip_ws(data, ak + 1, lim);
+                    let mut cur = s;
+                    while cur <= e && k < lim {
+                        let d = next_hex_token(data, k, lim);
+                        if !d.ok { break; }
+                        let mut dst_str: Vec<u8> = Vec::new();
+                        if direct { dst_str = utf16be_to_utf8(&d.obj.sval); }
+                        if cur <= 255 { set_map1(font, cur, cur, hex_to_i64(&d.obj.sval), dst_str); }
+                        font.cmap.push(cmap_item(cur, cur, hex_to_i64(&d.obj.sval), Vec::new(), false));
+                        cur = cur + 1;
+                        k = d.next;
+                    }
+                    j = k;
+                } else {
+                    let mut dst_str: Vec<u8> = Vec::new();
+                    if direct { dst_str = utf16be_to_utf8(&c.obj.sval); }
+                    if s <= 255 { set_map1(font, s, e, hex_to_i64(&c.obj.sval), dst_str); }
+                    font.cmap.push(cmap_item(s, e, hex_to_i64(&c.obj.sval), Vec::new(), true));
+                    j = c.next;
+                }
+                if a.obj.sval.len() == 2 { font.is_cid = true; }
+            }
+        }
+        i = lim + 4;
+    }
+    if font.cmap.len() > 0 { font.direct = direct; }
+}
+
+fn apply_named_encoding(font: &mut Font, name: &Vec<u8>) {
+    if eqb(name, "WinAnsiEncoding") { font.base_enc = 0; }
+    else if eqb(name, "MacRomanEncoding") { font.base_enc = 1; }
+    else if eqb(name, "StandardEncoding") { font.base_enc = 2; }
+    else if eqb(name, "PDFDocEncoding") { font.base_enc = 3; }
+}
+
+fn apply_differences(font: &mut Font, t: &Tables, enc: &Obj) {
+    let base = dict_get(enc, "BaseEncoding");
+    if base.kind == 4 { apply_named_encoding(font, &base.sval); }
+    let diffs = dict_get(enc, "Differences");
+    if diffs.kind != 6 { return; }
+    let mut code: i64 = 0;
+    let mut i = 0;
+    while i < diffs.items.len() {
+        let it = diffs.items[i];
+        if it.kind == 2 {
+            code = it.ival;
+        } else if it.kind == 4 {
+            let s = String::from_utf8_lossy(it.sval);
+            let uv = glyph_name_to_unicode(t, s);
+            if uv >= 0 {
+                let mut v: Vec<u8> = Vec::new();
+                append_utf8(&mut v, uv);
+                if code >= 0 && code <= 255 { set_map1(font, code, code, uv, v); }
+            }
+            code = code + 1;
+        }
+        i = i + 1;
+    }
+    font.direct = true;
+}
+
+fn sort_cmap(font: &mut Font) {
+    let n = font.cmap.len();
+    if n < 2 { return; }
+    let mut i = 1;
+    while i < n {
+        let mut j = i;
+        while j > 0 {
+            let a = font.cmap[j - 1].src;
+            let b = font.cmap[j].src;
+            if a <= b { break; }
+            let tmp = font.cmap[j - 1];
+            font.cmap[j - 1] = font.cmap[j];
+            font.cmap[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn cmap_lookup(font: &Font, code: i64) -> i64 {
+    let mut lo: usize = 0;
+    let mut hi: usize = font.cmap.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let it = font.cmap[mid];
+        if code < it.src {
+            hi = mid;
+        } else if code > it.end {
+            lo = mid + 1;
+        } else {
+            return it.dst + (code - it.src);
+        }
+    }
+    return -1;
+}
+
+fn cmap_lookup_str(font: &Font, code: i64) -> Vec<u8> {
+    let mut lo: usize = 0;
+    let mut hi: usize = font.cmap.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let it = font.cmap[mid];
+        if code < it.src {
+            hi = mid;
+        } else if code > it.end {
+            lo = mid + 1;
+        } else {
+            if it.dst_str.len() > 0 { return it.dst_str; }
+            if font.direct {
+                let mut s: Vec<u8> = Vec::new();
+                append_utf8(&mut s, it.dst + (code - it.src));
+                return s;
+            }
+            return Vec::new();
+        }
+    }
+    return Vec::new();
+}
+
+// Decode raw PDF string bytes into UTF-8 using the font's encoding.
+fn decode_font_bytes(t: &Tables, font: &Font, bytes: &Vec<u8>, out: &mut Vec<u8>) {
+    out.clear();
+    let step = if font.bpc > 0 { font.bpc } else { 1 };
+    let mut i = 0;
+    while i < bytes.len() {
+        let mut code: i64 = 0;
+        let mut k = 0;
+        while k < step && i < bytes.len() {
+            code = (code * 256) + (bytes[i] as i64);
+            i = i + 1;
+            k = k + 1;
+        }
+        if font.is_cid && step == 2 && code == 0 { continue; }
+        if step == 1 && code >= 0 && code <= 255 {
+            let idx = code as usize;
+            let ms = font.multi1[idx];
+            if ms.len() > 0 { out.extend_from_slice(&ms); continue; }
+            let u = font.map1[idx];
+            if u >= 0 {
+                if font.direct { append_utf8(out, u); }
+                else {
+                    let g = glyph_name_for_code(font, u);
+                    let gu = if g.len() > 0 { glyph_name_to_unicode(t, String::from_utf8_lossy(g)) } else { -1 };
+                    if gu >= 0 { append_utf8(out, gu); }
+                    else { append_utf8(out, u); }
+                }
+                continue;
+            }
+            append_utf8(out, base_codepoint(font.base_enc, code as i32));
+            continue;
+        }
+        let mapped = cmap_lookup_str(font, code);
+        if mapped.len() > 0 {
+            out.extend_from_slice(&mapped);
+            continue;
+        }
+        let u = cmap_lookup(font, code);
+        if u >= 0 {
+            if font.direct { append_utf8(out, u); }
+            else {
+                let g = glyph_name_for_code(font, u);
+                let gu = if g.len() > 0 { glyph_name_to_unicode(t, String::from_utf8_lossy(g)) } else { -1 };
+                if gu >= 0 { append_utf8(out, gu); }
+                else { append_utf8(out, u); }
+            }
+            continue;
+        }
+        if step == 1 {
+            append_utf8(out, base_codepoint(font.base_enc, code as i32));
+        } else if font.is_cid {
+            // Identity/UTF-16BE fallback
+            if code >= 0xD800 && code <= 0xDBFF { i = i + 2; continue; }
+            append_utf8(out, code);
+        } else {
+            append_utf8(out, code);
+        }
+    }
+}
+
+fn glyph_name_for_code(font: &Font, code: i64) -> Vec<u8> {
+    if code >= 0 && (code as usize) < font.glyph_names.len() { return font.glyph_names[code as usize]; }
+    return Vec::new();
+}
+
+// Minimal CFF parser for glyph names: reads Name INDEX, TopDICT, String INDEX,
+// CharStrings INDEX and charset to build GID -> glyph name.
+fn cff_read_index(data: &Vec<u8>, at: usize) -> ParsedVal {
+    if at + 2 > data.len() { return fail_val(at); }
+    let count = (((data[at] as i64) << 8) + (data[at + 1] as i64)) as usize;
+    if count == 0 { return ok_val(obj_null(), at + 2); }
+    let off_size = data[at + 2] as usize;
+    if off_size < 1 || off_size > 4 { return fail_val(at); }
+    let mut off: Vec<usize> = Vec::new();
+    let mut i = at + 3;
+    let mut k = 0;
+    while k <= count && i + off_size <= data.len() {
+        let mut v: usize = 0;
+        let mut b = 0;
+        while b < off_size { v = (v << 8) + (data[i + b] as usize); b = b + 1; }
+        off.push(v);
+        i = i + off_size;
+        k = k + 1;
+    }
+    let mut res = obj_null();
+    res.kind = 6;
+    let data_start = i + (off[0] - 1);
+    let mut j = 0;
+    while j < count && j + 1 < off.len() {
+        let s = data_start + (off[j] - 1);
+        let e = data_start + (off[j + 1] - 1);
+        if s < e && e <= data.len() { res.items.push(obj_bytes(5, slice_bytes(data, s, e))); }
+        else { res.items.push(obj_null()); }
+        j = j + 1;
+    }
+    return ok_val(res, data_start + (off[count] - 1));
+}
+
+struct CffInfo {
+    glyph_names: Vec<Vec<u8>>,
+    string_index: Vec<Vec<u8>>,
+}
+
+fn parse_cff(t: &Tables, data: &Vec<u8>) -> CffInfo {
+    let mut info = CffInfo { glyph_names: Vec::new(), string_index: Vec::new() };
+    if data.len() < 4 || data[0] != 1 { return info; }
+    let hdr = data[2] as usize;
+    if hdr + 4 > data.len() { return info; }
+    let name_idx = cff_read_index(data, hdr);
+    if !name_idx.ok { return info; }
+    let top_idx = cff_read_index(data, name_idx.next);
+    if !top_idx.ok || top_idx.obj.kind != 6 || top_idx.obj.items.len() == 0 { return info; }
+    let str_idx = cff_read_index(data, top_idx.next);
+    if str_idx.ok && str_idx.obj.kind == 6 {
+        let mut i = 0;
+        while i < str_idx.obj.items.len() {
+            info.string_index.push(str_idx.obj.items[i].sval);
+            i = i + 1;
+        }
+    }
+    let td = str_idx.next;
+    // Minimal TopDICT scan: find charset (op 15), CharStrings (op 17) operands.
+    let mut charset_sid: i64 = -1;
+    let mut charstrings_off: i64 = -1;
+    let mut i = td;
+    let mut stack: Vec<i64> = Vec::new();
+    while i < data.len() {
+        let b = data[i];
+        if b <= 21 {
+            if b == 15 && stack.len() > 0 { charset_sid = stack[stack.len() - 1]; }
+            if b == 17 && stack.len() > 0 { charstrings_off = stack[stack.len() - 1]; }
+            stack = Vec::new();
+            i = i + 1;
+            if b == 15 { break; }
+        } else if b == 28 {
+            if i + 2 < data.len() { stack.push((((data[i+1] as i64) << 8) + (data[i+2] as i64)) as i64); }
+            i = i + 3;
+        } else if b == 29 {
+            if i + 4 < data.len() {
+                let v = ((data[i+1] as i64) << 24) | ((data[i+2] as i64) << 16) | ((data[i+3] as i64) << 8) | (data[i+4] as i64);
+                stack.push(v);
+            }
+            i = i + 5;
+        } else if b >= 32 && b <= 246 {
+            stack.push((b as i64) - 139);
+            i = i + 1;
+        } else if b >= 247 && b <= 250 {
+            if i + 1 < data.len() { stack.push(((b as i64) - 247) * 256 + (data[i+1] as i64) + 108); }
+            i = i + 2;
+        } else if b >= 251 && b <= 254 {
+            if i + 1 < data.len() { stack.push(-((b as i64) - 251) * 256 - (data[i+1] as i64) - 108); }
+            i = i + 2;
+        } else { i = i + 1; }
+    }
+    if charstrings_off < 0 || (charstrings_off as usize) >= data.len() { return info; }
+    let cs = cff_read_index(data, charstrings_off as usize);
+    if !cs.ok || cs.obj.kind != 6 { return info; }
+    let n = cs.obj.items.len();
+    let mut sids: Vec<i64> = Vec::new();
+    let mut at = i;
+    if charset_sid == 0 { // ISOAdobe
+        let mut j = 0;
+        while j < n { sids.push(j as i64); j = j + 1; }
+    } else if charset_sid == 1 || charset_sid == 2 {
+        let mut fmt = 0;
+        if at < data.len() { fmt = data[at] as i64; at = at + 1; }
+        if fmt == 0 {
+            while sids.len() < n && at + 2 <= data.len() {
+                sids.push(((data[at] as i64) << 8) + (data[at + 1] as i64));
+                at = at + 2;
+            }
+        } else if fmt == 1 {
+            while sids.len() < n && at + 3 <= data.len() {
+                let first = ((data[at] as i64) << 8) + (data[at + 1] as i64);
+                let nleft = data[at + 2] as i64;
+                let mut k = 0;
+                while k <= nleft && sids.len() < n {
+                    sids.push(first + k);
+                    k = k + 1;
+                }
+                at = at + 3;
+            }
+        } else if fmt == 2 {
+            while sids.len() < n && at + 4 <= data.len() {
+                let first = ((data[at] as i64) << 8) + (data[at + 1] as i64);
+                let nleft = ((data[at + 2] as i64) << 8) + (data[at + 3] as i64);
+                let mut k = 0;
+                while k <= nleft && sids.len() < n {
+                    sids.push(first + k);
+                    k = k + 1;
+                }
+                at = at + 4;
+            }
+        }
+    } else if charset_sid >= 391 {
+        let mut fmt = 0;
+        if (charset_sid as usize) < data.len() { fmt = data[charset_sid as usize] as i64; }
+        if fmt == 0 {
+            let mut p = (charset_sid as usize) + 1;
+            while sids.len() < n && p + 2 <= data.len() {
+                sids.push(((data[p] as i64) << 8) + (data[p + 1] as i64));
+                p = p + 2;
+            }
+        }
+    }
+    let mut j = 0;
+    while j < n {
+        let sid = if j < sids.len() { sids[j] } else { j as i64 };
+        let mut nm: Vec<u8> = Vec::new();
+        if sid >= 0 && sid < 391 {
+            if sid >= 0 && sid < (t.cff_std.len() as i64) { nm = mk(t.cff_std[sid as usize]); }
+        } else if sid >= 391 && (sid - 391) < (info.string_index.len() as i64) {
+            nm = info.string_index[(sid - 391) as usize];
+        }
+        info.glyph_names.push(nm);
+        j = j + 1;
+    }
+    return info;
+}
+
+fn resolve_if_ref(doc: &mut Pdf, o: Obj) -> Obj {
+    if o.kind == 9 { return resolve_obj(doc, o.ival); }
+    return o;
+}
+
+fn parse_font_encoding(doc: &mut Pdf, t: &Tables, font_obj: &Obj) -> Font {
+    let mut f = def_font();
+    if font_obj.kind != 7 { return f; }
+    let subtype = dict_get(font_obj, "Subtype");
+    let is_type0 = eqb(&subtype.sval, "Type0");
+    let is_cid = eqb(&subtype.sval, "CIDFontType0") || eqb(&subtype.sval, "CIDFontType2");
+    if is_type0 || is_cid {
+        f.is_cid = true;
+        f.bpc = 2;
+    }
+    if is_type0 {
+        let enc = dict_get(font_obj, "Encoding");
+        if enc.kind == 4 {
+            if eqb(&enc.sval, "Identity-H") || eqb(&enc.sval, "Identity-V") {
+                f.bpc = 2;
+            } else {
+                let es = String::from_utf8_lossy(enc.sval);
+                if es.len() >= 4 && (es[0] == 85 || es[0] == 117) {
+                    f.cmap.push(cmap_item(0, 65535, 0, Vec::new(), true));
+                }
+                f.bpc = 2;
+            }
+        } else if enc.kind == 8 || (enc.kind == 9 && resolve_if_ref(doc, enc).kind == 8) {
+            let es = resolve_if_ref(doc, enc);
+            parse_cmap(&es.sval, &mut f, false);
+            if f.bpc <= 0 { f.bpc = 2; }
+        }
+        let desc = dict_get(font_obj, "DescendantFonts");
+        if desc.kind == 6 && desc.items.len() > 0 {
+            let df = resolve_if_ref(doc, desc.items[0]);
+            if df.kind == 7 {
+                let tu = resolve_if_ref(doc, dict_get(&df, "ToUnicode"));
+                if tu.kind == 8 { parse_cmap(&stream_bytes(doc, &tu), &mut f, true); }
+                let fd = resolve_if_ref(doc, dict_get(&df, "FontDescriptor"));
+                if fd.kind == 7 && !f.direct { load_cff_glyphs(doc, t, &fd, &mut f); }
+            }
+        }
+        let tu = resolve_if_ref(doc, dict_get(font_obj, "ToUnicode"));
+        if tu.kind == 8 { parse_cmap(&stream_bytes(doc, &tu), &mut f, true); }
+        sort_cmap(&mut f);
+        return f;
+    }
+    let tu = resolve_if_ref(doc, dict_get(font_obj, "ToUnicode"));
+    if tu.kind == 8 {
+        parse_cmap(&stream_bytes(doc, &tu), &mut f, true);
+    }
+    let enc = resolve_if_ref(doc, dict_get(font_obj, "Encoding"));
+    if enc.kind == 4 {
+        apply_named_encoding(&mut f, &enc.sval);
+    } else if enc.kind == 7 {
+        apply_differences(&mut f, t, &enc);
+    }
+    let fd = resolve_if_ref(doc, dict_get(font_obj, "FontDescriptor"));
+    if fd.kind == 7 && !f.direct { load_cff_glyphs(doc, t, &fd, &mut f); }
+    sort_cmap(&mut f);
+    return f;
+}
+
+fn load_cff_glyphs(doc: &mut Pdf, t: &Tables, fd: &Obj, f: &mut Font) {
+    let ff3 = resolve_if_ref(doc, dict_get(fd, "FontFile3"));
+    if ff3.kind != 8 { return; }
+    let data = stream_bytes(doc, &ff3);
+    let info = parse_cff(t, &data);
+    if info.glyph_names.len() > 0 { f.glyph_names = info.glyph_names; }
+}

@@ -1,3 +1,26 @@
 build_cache.ps1
 Inference Engineering.pdf
 tla/
+
+# Scratch/probe files from profiling and debugging (not needed to build)
+.*.bld
+.*.c
+.*.exe
+.*.txt
+
+# Build/intermediate outputs at repo root (bpdf.exe itself stays tracked)
+/*.exe
+!/bpdf.exe
+/*.c
+/*.txt
+/*.log
+
+# Editor/OS junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*~
+
+# Tests
+tests/

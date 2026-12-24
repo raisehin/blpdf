@@ -1,0 +1,704 @@
+// PDF object parser, XRef/XRef stream, object streams, page tree.
+
+struct Obj {
+    kind: i32, // 0=null,1=bool,2=int,3=real,4=name,5=string,6=array,7=dict,8=stream,9=ref
+    ival: i64,
+    fval: f64,
+    sval: Vec<u8>,
+    items: Vec<Obj>,
+    keys: Vec<Vec<u8>>,
+    vals: Vec<Obj>,
+}
+
+struct ParsedVal {
+    obj: Obj,
+    next: usize,
+    ok: bool,
+}
+
+struct XRefEntry {
+    kind: i32, // 0=free,1=in_use,2=compressed
+    a: i64,    // offset or ObjStm number
+    b: i64,    // generation or index
+}
+
+struct Pdf<'a> {
+    data: &'a Vec<u8>,
+    xref: Vec<XRefEntry>,
+    trailer: Obj,
+    mode: i32, // 0=default,1=strict,2=permissive
+    errors: i64,
+    pages: Vec<i64>,
+    cache: Vec<Obj>,
+    cached: Vec<bool>,
+    objstm_ids: Vec<i64>,        // decoded ObjStm cache, keyed by object number
+    objstm_data: Vec<Vec<u8>>,
+    objstm_first: Vec<i64>,
+    objstm_pairs: Vec<Vec<i64>>, // parsed header pairs, aligned with objstm_ids
+}
+
+fn obj_null() -> Obj {
+    return Obj { kind: 0, ival: 0, fval: 0.0, sval: Vec::new(), items: Vec::new(), keys: Vec::new(), vals: Vec::new() };
+}
+
+fn obj_int(v: i64) -> Obj {
+    let mut o = obj_null();
+    o.kind = 2;
+    o.ival = v;
+    return o;
+}
+
+fn obj_bytes(k: i32, v: Vec<u8>) -> Obj {
+    let mut o = obj_null();
+    o.kind = k;
+    o.sval = v;
+    return o;
+}
+
+fn dict_get(o: &Obj, key: str) -> Obj {
+    if o.kind != 7 && o.kind != 8 { return obj_null(); }
+    let mut i = 0;
+    while i < o.keys.len() {
+        if eq_name(&o.keys[i], key) { return o.vals[i]; }
+        i = i + 1;
+    }
+    return obj_null();
+}
+
+fn dict_has(o: &Obj, key: str) -> bool {
+    if o.kind != 7 && o.kind != 8 { return false; }
+    let mut i = 0;
+    while i < o.keys.len() {
+        if eq_name(&o.keys[i], key) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn skip_ws(data: &Vec<u8>, mut i: usize, limit: usize) -> usize {
+    let n = if limit < data.len() { limit } else { data.len() };
+    while i < n {
+        let c = data[i];
+        if is_ws(c) { i = i + 1; continue; }
+        if c == 37 {
+            while i < n && data[i] != 10 && data[i] != 13 { i = i + 1; }
+            continue;
+        }
+        break;
+    }
+    return i;
+}
+
+fn ok_val(o: Obj, next: usize) -> ParsedVal {
+    return ParsedVal { obj: o, next: next, ok: true };
+}
+
+fn fail_val(next: usize) -> ParsedVal {
+    return ParsedVal { obj: obj_null(), next: next, ok: false };
+}
+
+fn parse_pdf_string(data: &Vec<u8>, start: usize, limit: usize) -> ParsedVal {
+    let mut out: Vec<u8> = Vec::new();
+    let mut depth = 1;
+    let mut i = start + 1;
+    while i < limit && depth > 0 {
+        let c = data[i];
+        if c == 92 {
+            i = i + 1;
+            if i >= limit { break; }
+            let e = data[i];
+            if e == 110 { out.push(10); i = i + 1; }
+            else if e == 114 { out.push(13); i = i + 1; }
+            else if e == 116 { out.push(9); i = i + 1; }
+            else if e == 98 { out.push(8); i = i + 1; }
+            else if e == 102 { out.push(12); i = i + 1; }
+            else if e == 13 {
+                i = i + 1;
+                if i < limit && data[i] == 10 { i = i + 1; }
+            } else if e == 10 { i = i + 1; }
+            else if e >= 48 && e <= 55 {
+                let mut v = 0;
+                let mut k = 0;
+                while k < 3 && i < limit && data[i] >= 48 && data[i] <= 55 {
+                    v = v * 8 + (data[i] - 48) as i32;
+                    i = i + 1;
+                    k = k + 1;
+                }
+                out.push((v & 255) as u8);
+            } else {
+                out.push(e);
+                i = i + 1;
+            }
+        } else if c == 40 {
+            depth = depth + 1;
+            out.push(40);
+            i = i + 1;
+        } else if c == 41 {
+            depth = depth - 1;
+            if depth > 0 { out.push(41); }
+            i = i + 1;
+        } else {
+            out.push(c);
+            i = i + 1;
+        }
+    }
+    return ok_val(obj_bytes(5, out), i);
+}
+
+fn parse_pdf_hex_string(data: &Vec<u8>, start: usize, limit: usize) -> ParsedVal {
+    let mut out: Vec<u8> = Vec::new();
+    let mut hi: i32 = -1;
+    let mut i = start + 1;
+    while i < limit && data[i] != 62 {
+        let v = hex_val(data[i]);
+        if v >= 0 {
+            if hi < 0 { hi = v; }
+            else { out.push(((hi * 16) + v) as u8); hi = -1; }
+        }
+        i = i + 1;
+    }
+    if hi >= 0 { out.push((hi * 16) as u8); }
+    if i < limit { i = i + 1; }
+    return ok_val(obj_bytes(5, out), i);
+}
+
+fn parse_pdf_name(data: &Vec<u8>, start: usize, limit: usize) -> ParsedVal {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = start + 1;
+    while i < limit && !is_ws(data[i]) && !is_delim(data[i]) {
+        if data[i] == 35 && i + 2 < limit {
+            let h = hex_val(data[i + 1]);
+            let l = hex_val(data[i + 2]);
+            if h >= 0 && l >= 0 {
+                out.push(((h * 16) + l) as u8);
+                i = i + 3;
+                continue;
+            }
+        }
+        out.push(data[i]);
+        i = i + 1;
+    }
+    return ok_val(obj_bytes(4, out), i);
+}
+
+fn parse_pdf_object(data: &Vec<u8>, start: usize, limit: usize, depth: i32) -> ParsedVal {
+    if depth > 64 { return fail_val(start); }
+    let n = if limit < data.len() { limit } else { data.len() };
+    let i = skip_ws(data, start, n);
+    if i >= n { return fail_val(i); }
+    let c = data[i];
+    if c == 40 { return parse_pdf_string(data, i, n); }
+    if c == 60 {
+        if i + 1 < n && data[i + 1] == 60 {
+            let mut o = obj_null();
+            o.kind = 7;
+            let mut j = skip_ws(data, i + 2, n);
+            while j < n {
+                if j + 1 < n && data[j] == 62 && data[j + 1] == 62 { j = j + 2; break; }
+                let key = parse_pdf_object(data, j, n, depth + 1);
+                if !key.ok { return fail_val(j); }
+                if key.obj.kind != 4 { j = key.next; continue; }
+                let val = parse_pdf_object(data, key.next, n, depth + 1);
+                if !val.ok { return fail_val(key.next); }
+                o.keys.push(key.obj.sval);
+                o.vals.push(val.obj);
+                j = skip_ws(data, val.next, n);
+            }
+            // Stream object?
+            let st = skip_ws(data, j, n);
+            if st + 6 <= n && data[st] == 115 && data[st + 1] == 116 && data[st + 2] == 114
+                && data[st + 3] == 101 && data[st + 4] == 97 && data[st + 5] == 109 {
+                let mut p = st + 6;
+                if p < n && data[p] == 13 { p = p + 1; if p < n && data[p] == 10 { p = p + 1; } }
+                else if p < n && data[p] == 10 { p = p + 1; }
+                else if p < n && data[p] == 13 { p = p + 1; }
+                let mut e = p;
+                let mut after = 0;
+                let lenv = dict_get(&o, "Length");
+                if lenv.kind == 2 && lenv.ival >= 0 {
+                    let cand = p + (lenv.ival as usize);
+                    if cand <= n {
+                        let es = skip_ws(data, cand, n);
+                        if es + 9 <= n && data[es] == 101 && data[es + 1] == 110 && data[es + 2] == 100
+                            && data[es + 3] == 115 && data[es + 4] == 116 && data[es + 5] == 114
+                            && data[es + 6] == 101 && data[es + 7] == 97 && data[es + 8] == 109 {
+                            e = cand;
+                            after = es + 9;
+                        }
+                    }
+                }
+                if after == 0 {
+                    let ee = find_word(data, &mk("endstream"), p);
+                    if ee >= 0 { e = ee as usize; after = e + 9; }
+                    else { e = n; after = n; }
+                    while e > p && (data[e - 1] == 10 || data[e - 1] == 13) { e = e - 1; }
+                }
+                o.kind = 8;
+                o.sval = slice_bytes(data, p, e);
+                return ok_val(o, after);
+            }
+            return ok_val(o, j);
+        }
+        return parse_pdf_hex_string(data, i, n);
+    }
+    if c == 47 { return parse_pdf_name(data, i, n); }
+    if c == 91 {
+        let mut a = obj_null();
+        a.kind = 6;
+        let mut j = skip_ws(data, i + 1, n);
+        while j < n && data[j] != 93 {
+            let v = parse_pdf_object(data, j, n, depth + 1);
+            if !v.ok { return fail_val(j); }
+            a.items.push(v.obj);
+            j = skip_ws(data, v.next, n);
+        }
+        if j < n { j = j + 1; }
+        return ok_val(a, j);
+    }
+    if c == 123 { // '{' quick skip
+        let mut j = i + 1;
+        while j < n && data[j] != 125 { j = j + 1; }
+        if j < n { j = j + 1; }
+        return ok_val(obj_null(), j);
+    }
+    // number, keyword, or indirect reference
+    let mut j = i;
+    while j < n && !is_ws(data[j]) && !is_delim(data[j]) { j = j + 1; }
+    let len = j - i;
+    let mut tok: Vec<u8> = Vec::new();
+    let mut k = i;
+    while k < j { tok.push(data[k]); k = k + 1; }
+    if len == 4 && tok[0] == 116 && tok[1] == 114 && tok[2] == 117 && tok[3] == 101 {
+        let mut o = obj_null(); o.kind = 1; o.ival = 1;
+        return ok_val(o, j);
+    }
+    if len == 5 && tok[0] == 102 && tok[1] == 97 && tok[2] == 108 && tok[3] == 115 && tok[4] == 101 {
+        let mut o = obj_null(); o.kind = 1; o.ival = 0;
+        return ok_val(o, j);
+    }
+    if len == 4 && tok[0] == 110 && tok[1] == 117 && tok[2] == 108 && tok[3] == 108 {
+        return ok_val(obj_null(), j);
+    }
+    let mut isnum = len > 0;
+    let mut k = 0;
+    let mut ndot = 0;
+    while k < len {
+        let ch = tok[k];
+        if ch == 46 { ndot = ndot + 1; }
+        else if (ch < 48 || ch > 57) && !(k == 0 && ch == 43) && !(k == 0 && ch == 45) { isnum = false; }
+        k = k + 1;
+    }
+    if isnum && ndot <= 1 {
+        let mut num: i64 = 0;
+        let mut frac: f64 = 0.0;
+        let mut div: f64 = 1.0;
+        let mut neg = false;
+        let mut dot = false;
+        let mut k = 0;
+        if tok[0] == 45 { neg = true; k = 1; }
+        else if tok[0] == 43 { k = 1; }
+        while k < len {
+            let ch = tok[k];
+            if ch == 46 { dot = true; }
+            else if ch >= 48 && ch <= 57 {
+                let d = (ch - 48) as i64;
+                if dot { frac = frac + (d as f64) / div; div = div * 10.0; }
+                else { num = num * 10 + d; }
+            }
+            k = k + 1;
+        }
+        if ndot == 0 {
+            if neg { num = -num; }
+            // Check for indirect reference "num gen R"
+            let j2 = skip_ws(data, j, n);
+            let mut k2 = j2;
+            while k2 < n && data[k2] >= 48 && data[k2] <= 57 { k2 = k2 + 1; }
+            if k2 > j2 {
+                let j3 = skip_ws(data, k2, n);
+                if j3 + 1 <= n && data[j3] == 82 && (j3 + 1 == n || is_ws(data[j3 + 1]) || is_delim(data[j3 + 1])) {
+                    let mut gen: i64 = 0;
+                    let mut m = j2;
+                    while m < k2 { gen = gen * 10 + (data[m] - 48) as i64; m = m + 1; }
+                    let mut o = obj_null();
+                    o.kind = 9;
+                    o.ival = num;
+                    o.fval = gen as f64;
+                    return ok_val(o, j3 + 1);
+                }
+            }
+            return ok_val(obj_int(num), j);
+        }
+        let mut v = (num as f64) + frac;
+        if neg { v = -v; }
+        let mut o = obj_null();
+        o.kind = 3;
+        o.fval = v;
+        return ok_val(o, j);
+    }
+    return ok_val(obj_bytes(4, tok), j);
+}
+
+// Parse "num gen obj <value>" / "num gen stream" at a byte offset.
+fn parse_indirect_at(data: &Vec<u8>, pos: usize) -> ParsedVal {
+    let n = data.len();
+    let mut i = skip_ws(data, pos, n);
+    let mut num: i64 = 0;
+    let mut got = false;
+    while i < n && data[i] >= 48 && data[i] <= 57 {
+        num = num * 10 + (data[i] - 48) as i64;
+        i = i + 1;
+        got = true;
+    }
+    if !got { return fail_val(pos); }
+    let mut i = skip_ws(data, i, n);
+    let mut gen: i64 = 0;
+    let mut g = false;
+    while i < n && data[i] >= 48 && data[i] <= 57 {
+        gen = gen * 10 + (data[i] - 48) as i64;
+        i = i + 1;
+        g = true;
+    }
+    if !g { return fail_val(pos); }
+    let i = skip_ws(data, i, n);
+    if i + 3 > n || data[i] != 111 || data[i + 1] != 98 || data[i + 2] != 106 { return fail_val(pos); }
+    let v = parse_pdf_object(data, i + 3, n, 0);
+    return v;
+}
+
+fn find_startxref(data: &Vec<u8>) -> i64 {
+    let mut end = data.len();
+    let start = if end > 4096 { end - 4096 } else { 0 };
+    let mut i = end;
+    let w = mk("startxref");
+    while i > start {
+        let from = if i - start > 64 { i - 64 } else { start };
+        let mut j = from;
+        while j + w.len() <= i {
+            let p = find_word_r(data, &w, j, i);
+            if p < 0 { break; }
+            let mut k = (p as usize) + w.len();
+            k = skip_ws(data, k, data.len());
+            let mut val: i64 = 0;
+            let mut ok = false;
+            while k < data.len() && data[k] >= 48 && data[k] <= 57 {
+                val = val * 10 + (data[k] - 48) as i64;
+                k = k + 1;
+                ok = true;
+            }
+            if ok { return val; }
+            j = (p as usize) + w.len();
+        }
+        i = from;
+    }
+    return -1;
+}
+
+fn parse_xref_table(doc: &mut Pdf, off: i64) -> i64 {
+    let data = doc.data;
+    if off < 0 || (off as usize) + 4 > data.len() { return -1; }
+    let mut i = off as usize;
+    if !(data[i] == 120 && data[i + 1] == 114 && data[i + 2] == 101 && data[i + 3] == 102) { return -1; }
+    i = skip_ws(data, i + 4, data.len());
+    loop {
+        let mut first: i64 = 0;
+        let mut cnt: i64 = 0;
+        let mut was = false;
+        while i < data.len() && data[i] >= 48 && data[i] <= 57 {
+            first = first * 10 + (data[i] - 48) as i64; i = i + 1; was = true;
+        }
+        if !was { break; }
+        i = skip_ws(data, i, data.len());
+        was = false;
+        while i < data.len() && data[i] >= 48 && data[i] <= 57 {
+            cnt = cnt * 10 + (data[i] - 48) as i64; i = i + 1; was = true;
+        }
+        if !was { break; }
+        i = skip_ws(data, i, data.len());
+        let mut k = 0;
+        while k < cnt && i + 18 <= data.len() {
+            let mut a: i64 = 0;
+            let mut p = i;
+            let mut ok = true;
+            let mut digs = 0;
+            while p < data.len() && data[p] >= 48 && data[p] <= 57 {
+                a = a * 10 + (data[p] - 48) as i64; p = p + 1; digs = digs + 1;
+            }
+            if digs != 10 { ok = false; }
+            if p < data.len() && data[p] == 32 { p = p + 1; } else { ok = false; }
+            let mut b: i64 = 0;
+            digs = 0;
+            while p < data.len() && data[p] >= 48 && data[p] <= 57 {
+                b = b * 10 + (data[p] - 48) as i64; p = p + 1; digs = digs + 1;
+            }
+            if digs != 5 { ok = false; }
+            if p < data.len() && data[p] == 32 { p = p + 1; } else { ok = false; }
+            let typ = if p < data.len() { data[p] } else { 0 };
+            if typ == 110 { // 'n'
+                let num = (first + k) as usize;
+                if doc.xref.len() <= num {
+                    let mut cur = doc.xref.len();
+                    while cur <= num { doc.xref.push(XRefEntry { kind: 0, a: 0, b: 0 }); cur = cur + 1; }
+                }
+                if doc.xref[num].kind == 0 {
+                    doc.xref[num] = XRefEntry { kind: 1, a: a, b: b };
+                }
+            }
+            i = skip_ws(data, p + 1, data.len());
+            k = k + 1;
+        }
+        i = skip_ws(data, i, data.len());
+        if i + 7 <= data.len() && data[i] == 116 && data[i + 1] == 114 && data[i + 2] == 97
+            && data[i + 3] == 105 && data[i + 4] == 108 && data[i + 5] == 101 && data[i + 6] == 114 { break; }
+    }
+    if i + 7 <= data.len() && data[i] == 116 && data[i + 1] == 114 && data[i + 2] == 97
+        && data[i + 3] == 105 && data[i + 4] == 108 && data[i + 5] == 101 && data[i + 6] == 114 {
+        i = skip_ws(data, i + 7, data.len());
+    }
+    let tv = parse_pdf_object(data, i, data.len(), 0);
+    if !tv.ok || tv.obj.kind != 7 { return -1; }
+    let prev = dict_get(&tv.obj, "Prev");
+    let xstm = dict_get(&tv.obj, "XRefStm");
+    if xstm.kind == 2 && xstm.ival > 0 && xstm.ival != off {
+        parse_xref_stream(doc, xstm.ival);
+    }
+    if doc.trailer.kind == 0 { doc.trailer = tv.obj; }
+    return prev.ival;
+}
+
+fn read_be(data: &Vec<u8>, at: usize, n: i32) -> i64 {
+    let mut v: i64 = 0;
+    let mut k = 0;
+    while k < n && at + k < data.len() {
+        v = (v << 8) | (data[at + k] as i64);
+        k = k + 1;
+    }
+    return v;
+}
+
+fn parse_xref_stream(doc: &mut Pdf, off: i64) -> i64 {
+    let pv = parse_indirect_at(doc.data, off as usize);
+    if !pv.ok || pv.obj.kind != 8 { return -1; }
+    let obj = pv.obj;
+    let w = dict_get(&obj, "W");
+    if w.kind != 6 || w.items.len() < 3 { return -1; }
+    let w0 = w.items[0].ival;
+    let w1 = w.items[1].ival;
+    let w2 = w.items[2].ival;
+    if w0 < 0 || w1 < 0 || w2 < 0 || w0 > 8 || w1 > 8 || w2 > 8 { return -1; }
+    let row = (w0 + w1 + w2) as usize;
+    if row == 0 { return -1; }
+    let dec = stream_bytes(doc, &obj);
+    let size = dict_get(&obj, "Size").ival;
+    let mut index: Vec<i64> = Vec::new();
+    let idx = dict_get(&obj, "Index");
+    if idx.kind == 6 {
+        let mut k = 0;
+        while k + 1 < idx.items.len() {
+            index.push(idx.items[k].ival);
+            index.push(idx.items[k + 1].ival);
+            k = k + 2;
+        }
+    } else {
+        index.push(0);
+        index.push(size);
+    }
+    let mut at: usize = 0;
+    let mut g = 0;
+    while g + 1 < index.len() {
+        let first = index[g];
+        let cnt = index[g + 1];
+        let mut k: i64 = 0;
+        while k < cnt && (at + row) <= dec.len() {
+            let t = if w0 == 0 { 1 } else { read_be(&dec, at, w0) };
+            let a = read_be(&dec, at + (w0 as usize), w1);
+            let b = read_be(&dec, at + ((w0 + w1) as usize), w2);
+            let num = (first + k) as usize;
+            if doc.xref.len() <= num {
+                let mut cur = doc.xref.len();
+                while cur <= num { doc.xref.push(XRefEntry { kind: 0, a: 0, b: 0 }); cur = cur + 1; }
+            }
+            if doc.xref[num].kind == 0 && (t == 0 || t == 1 || t == 2) {
+                doc.xref[num] = XRefEntry { kind: t as i32, a: a, b: b };
+            }
+            at = at + row;
+            k = k + 1;
+        }
+        g = g + 2;
+    }
+    if doc.trailer.kind == 0 { doc.trailer = obj; }
+    return dict_get(&obj, "Prev").ival;
+}
+
+fn stream_bytes(doc: &Pdf, obj: &Obj) -> Vec<u8> {
+    if obj.kind != 8 { return Vec::new(); }
+    let filter = dict_get(obj, "Filter");
+    let parms = dict_get(obj, "DecodeParms");
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    let mut items: Vec<Obj> = Vec::new();
+    if filter.kind == 4 { names.push(filter.sval); items.push(parms); }
+    else if filter.kind == 6 {
+        let mut i = 0;
+        while i < filter.items.len() {
+            names.push(filter.items[i].sval);
+            if parms.kind == 6 && i < parms.items.len() { items.push(parms.items[i]); }
+            else { items.push(parms); }
+            i = i + 1;
+        }
+    }
+    let mut d = slice_bytes(&obj.sval, 0, obj.sval.len());
+    let mut i = 0;
+    while i < names.len() {
+        let p = items[i];
+        let pred = dict_get(&p, "Predictor").ival;
+        let cols = dict_get(&p, "Columns").ival;
+        let colr = dict_get(&p, "Colors").ival;
+        let bpc = dict_get(&p, "BitsPerComponent").ival;
+        let early = dict_get(&p, "EarlyChange").ival;
+        d = decode_filter_stage(&d, 0, d.len(), &names[i], pred as i32, cols as i32, colr as i32, bpc as i32, early as i32);
+        i = i + 1;
+    }
+    return d;
+}
+
+fn resolve_obj(doc: &mut Pdf, num: i64) -> Obj {
+    if num <= 0 || (num as usize) >= doc.xref.len() { return obj_null(); }
+    let idx = num as usize;
+    if doc.cached[idx] { return doc.cache[idx]; }
+    let e = doc.xref[idx];
+    let mut result = obj_null();
+    if e.kind == 1 {
+        let pv = parse_indirect_at(doc.data, e.a as usize);
+        result = pv.obj;
+    } else if e.kind == 2 {
+        // Decode each ObjStm once and cache its bytes + header pairs;
+        // compressed objects may number in the thousands and share only
+        // a few ObjStm streams, so neither is worth redoing per resolve.
+        let mut oc_found: i64 = -1;
+        let mut oc = 0;
+        while oc < doc.objstm_ids.len() {
+            if doc.objstm_ids[oc] == e.a { oc_found = oc as i64; break; }
+            oc = oc + 1;
+        }
+        if oc_found >= 0 {
+            let oc = oc_found as usize;
+            let pairs = doc.objstm_pairs[oc];
+            let idx = e.b as usize;
+            if idx * 2 + 1 >= pairs.len() { return obj_null(); }
+            if pairs[idx * 2] != num { return obj_null(); }
+            let at = (doc.objstm_first[oc] as usize) + (pairs[idx * 2 + 1] as usize);
+            if at >= doc.objstm_data[oc].len() { return obj_null(); }
+            let pv = parse_pdf_object(&doc.objstm_data[oc], at, doc.objstm_data[oc].len(), 0);
+            result = pv.obj;
+        } else {
+            let stm = resolve_obj(doc, e.a);
+            if stm.kind == 8 {
+                let dec = stream_bytes(doc, &stm);
+                let first = dict_get(&stm, "First").ival;
+                if first >= 0 && (first as usize) < dec.len() {
+                    let mut pairs: Vec<i64> = Vec::new();
+                    let hlim = first as usize;
+                    let mut k = 0;
+                    while k + 1 < hlim {
+                        let a = parse_pdf_object(&dec, k, hlim, 0);
+                        if !a.ok || a.obj.kind != 2 { break; }
+                        let b = parse_pdf_object(&dec, a.next, hlim, 0);
+                        if !b.ok || b.obj.kind != 2 { break; }
+                        pairs.push(a.obj.ival);
+                        pairs.push(b.obj.ival);
+                        k = b.next;
+                    }
+                    let idx = e.b as usize;
+                    if idx * 2 + 1 >= pairs.len() { return obj_null(); }
+                    if pairs[idx * 2] != num { return obj_null(); }
+                    let at = (first as usize) + (pairs[idx * 2 + 1] as usize);
+                    if at >= dec.len() { return obj_null(); }
+                    let pv = parse_pdf_object(&dec, at, dec.len(), 0);
+                    result = pv.obj;
+                    doc.objstm_ids.push(e.a);
+                    doc.objstm_data.push(dec);
+                    doc.objstm_first.push(first);
+                    doc.objstm_pairs.push(pairs);
+                }
+            }
+        }
+    }
+    if result.kind != 8 && result.sval.len() < 4096 && result.items.len() < 64 && result.vals.len() < 64 {
+        doc.cache[idx] = result;
+        doc.cached[idx] = true;
+    }
+    return result;
+}
+
+fn load_pdf(data: &Vec<u8>, mode: i32) -> Pdf {
+    let mut doc = Pdf {
+        data: data,
+        xref: Vec::new(),
+        trailer: obj_null(),
+        mode: mode,
+        errors: 0,
+        pages: Vec::new(),
+        cache: Vec::new(),
+        cached: Vec::new(),
+        objstm_ids: Vec::new(),
+        objstm_data: Vec::new(),
+        objstm_first: Vec::new(),
+        objstm_pairs: Vec::new(),
+    };
+    let sx = find_startxref(data);
+    if sx < 0 {
+        doc.errors = doc.errors + 1;
+        return doc;
+    }
+    let mut off = sx;
+    let mut seen: Vec<i64> = Vec::new();
+    let mut steps = 0;
+    while off >= 0 && steps < 64 {
+        let mut dup = false;
+        let mut i = 0;
+        while i < seen.len() {
+            if seen[i] == off { dup = true; }
+            i = i + 1;
+        }
+        if dup { break; }
+        seen.push(off);
+        steps = steps + 1;
+        if (off as usize) + 4 <= data.len() && data[off as usize] == 120 && data[off as usize + 1] == 114
+            && data[off as usize + 2] == 101 && data[off as usize + 3] == 102 {
+            off = parse_xref_table(&mut doc, off);
+        } else {
+            off = parse_xref_stream(&mut doc, off);
+        }
+    }
+    let mut i = 0;
+    while i < doc.xref.len() {
+        doc.cache.push(obj_null());
+        doc.cached.push(false);
+        i = i + 1;
+    }
+    return doc;
+}
+
+fn build_pages(doc: &mut Pdf) {
+    if doc.trailer.kind == 0 { return; }
+    let root = resolve_obj(doc, dict_get(&doc.trailer, "Root").ival);
+    let mut stack: Vec<i64> = Vec::new();
+    stack.push(dict_get(&root, "Pages").ival);
+    let mut steps = 0;
+    while stack.len() > 0 && steps < 200000 {
+        steps = steps + 1;
+        let num = stack.pop();
+        if num <= 0 { continue; }
+        let node = resolve_obj(doc, num);
+        let typ = dict_get(&node, "Type");
+        let kids = dict_get(&node, "Kids");
+        if eq_name(&typ.sval, "Page") {
+            doc.pages.push(num);
+        } else if kids.kind == 6 {
+            let mut i = kids.items.len();
+            while i > 0 {
+                i = i - 1;
+                if kids.items[i].kind == 9 { stack.push(kids.items[i].ival); }
+            }
+        }
+    }
+}

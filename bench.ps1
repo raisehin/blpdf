@@ -1,4 +1,4 @@
-param([string]$Pdf, [int]$Runs = 7)
+param([string]$Pdf, [int]$Runs = 3)
 $ErrorActionPreference = 'Stop'
 if (-not $Pdf) { Write-Error 'usage: bench.ps1 -Pdf <file.pdf> [-Runs <n>]'; exit 1 }
 if ($Runs -lt 1) { Write-Error '-Runs must be at least 1'; exit 1 }
