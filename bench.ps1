@@ -2,9 +2,9 @@ param([string]$Pdf, [int]$Runs = 3)
 $ErrorActionPreference = 'Stop'
 if (-not $Pdf) { Write-Error 'usage: bench.ps1 -Pdf <file.pdf> [-Runs <n>]'; exit 1 }
 if ($Runs -lt 1) { Write-Error '-Runs must be at least 1'; exit 1 }
-$bpdf = Join-Path $PSScriptRoot 'bpdf.exe'
+$blpdf = Join-Path $PSScriptRoot 'blpdf.exe'
 $tmp = [System.IO.Path]::GetTempPath()
-$bo = Join-Path $tmp 'bench-bpdf.txt'
+$bo = Join-Path $tmp 'bench-blpdf.txt'
 
 function Measure-Median([string]$Exe, [string[]]$CmdArgs, [int]$Count) {
     # 2 warm-up runs (not counted), then $Count timed runs -> median
@@ -24,6 +24,6 @@ function Measure-Median([string]$Exe, [string[]]$CmdArgs, [int]$Count) {
 
 Write-Output "PDF: $Pdf"
 Write-Output ("Size: {0:N2} MB" -f ((Get-Item -LiteralPath $Pdf).Length / 1MB))
-$b = Measure-Median $bpdf @($Pdf, '-o', $bo) $Runs
-Write-Output ("bpdf runs (ms): {0} | median: {1:N2} ms" -f (($b.runs | ForEach-Object { '{0:N2}' -f $_ }) -join ', '), $b.median)
-Write-Output ("bpdf output: {0} bytes" -f (Get-Item $bo).Length)
+$b = Measure-Median $blpdf @($Pdf, '-o', $bo) $Runs
+Write-Output ("blpdf runs (ms): {0} | median: {1:N2} ms" -f (($b.runs | ForEach-Object { '{0:N2}' -f $_ }) -join ', '), $b.median)
+Write-Output ("blpdf output: {0} bytes" -f (Get-Item $bo).Length)

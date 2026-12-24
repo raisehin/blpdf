@@ -1,4 +1,4 @@
-// bpdf - PDF text extractor written in BuildLang
+// blpdf - PDF text extractor written in BuildLang
 // Pure text-layer extraction: DEFLATE/zlib streams + PDF content operators.
 
 fn is_ws(c: u8) -> bool {

@@ -1,4 +1,4 @@
-// bpdf CLI: extract, info, search, bench, help.
+// blpdf CLI: extract, info, search, bench, help.
 
 extern "C" {
     fn putchar(c: i32) -> i32 ~ Foreign;
@@ -37,12 +37,12 @@ fn default_options() -> Options {
 }
 
 fn print_usage() ~ Console {
-    println!("bpdf - PDF text extraction (BuildLang)");
+    println!("blpdf - PDF text extraction (BuildLang)");
     println!("");
-    println!("Usage: bpdf <command> [options] <input.pdf>");
+    println!("Usage: blpdf <command> [options] <input.pdf>");
     println!("");
     println!("Commands:");
-    println!("  extract     Extract text (default; like `bpdf file.pdf`)");
+    println!("  extract     Extract text (default; like `blpdf file.pdf`)");
     println!("  info        Show document information");
     println!("  search      Search text across all pages: search <pattern> <file.pdf>");
     println!("  bench       Benchmark extraction performance");

@@ -8,9 +8,9 @@ tla/
 .*.exe
 .*.txt
 
-# Build/intermediate outputs at repo root (bpdf.exe itself stays tracked)
+# Build/intermediate outputs at repo root (blpdf.exe itself stays tracked)
 /*.exe
-!/bpdf.exe
+!/blpdf.exe
 /*.c
 /*.txt
 /*.log
