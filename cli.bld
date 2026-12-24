@@ -256,6 +256,7 @@ struct PagePrep {
     content_idxs: Vec<i64>,
     fonts: Vec<FontRef>,
     xobjs: Vec<XObjSrc>,
+    page_box: [f64; 4],
 }
 
 struct DecodeCtx<'a> {
@@ -323,38 +324,37 @@ fn collect_prep(doc: &mut Pdf, t: &Tables, page: &Obj, res: &Obj,
                 font_table: &mut Vec<Font>, font_cache: &mut Vec<FontCacheEntry>,
                 srcs: &mut Vec<Obj>, src_ids: &mut Vec<i64>,
                 form_font_ids: &mut Vec<i64>, form_fonts: &mut Vec<Vec<FontRef>>) -> PagePrep {
-    let mut prep = PagePrep { content_idxs: Vec::new(), fonts: Vec::new(), xobjs: Vec::new() };
-    let c = dict_get(page, "Contents");
-    if c.kind == 9 {
-        let oid = c.ival;
-        let mut idx = find_id(src_ids, oid);
-        if idx < 0 {
-            let o = resolve_obj(doc, oid);
-            if o.kind == 8 { idx = append_src(srcs, src_ids, o, oid); }
+    let mut boxv: [f64; 4] = [0.0, 0.0, 612.0, 792.0];
+    let mb = dict_get(page, "MediaBox");
+    if mb.kind == 6 && mb.items.len() >= 4 {
+        let mut q = 0;
+        while q < 4 {
+            let it = mb.items[q];
+            boxv[q] = if it.kind == 2 { it.ival as f64 } else { it.fval };
+            q = q + 1;
         }
-        if idx >= 0 { prep.content_idxs.push(idx); }
-    } else if c.kind == 8 {
+        if boxv[2] < boxv[0] { let t = boxv[0]; boxv[0] = boxv[2]; boxv[2] = t; }
+        if boxv[3] < boxv[1] { let t = boxv[1]; boxv[1] = boxv[3]; boxv[3] = t; }
+    }
+    let mut prep = PagePrep { content_idxs: Vec::new(), fonts: Vec::new(), xobjs: Vec::new(), page_box: boxv };
+    // /Contents may be a stream, an array of streams, or a ref to either.
+    let mut c = dict_get(page, "Contents");
+    if c.kind == 9 { c = resolve_obj(doc, c.ival); }
+    if c.kind == 8 {
         prep.content_idxs.push(append_src(srcs, src_ids, c, -1));
     } else if c.kind == 6 {
         let mut i = 0;
         while i < c.items.len() {
-            let it = c.items[i];
-            if it.kind == 9 {
-                let oid = it.ival;
-                let mut idx = find_id(src_ids, oid);
-                if idx < 0 {
-                    let o = resolve_obj(doc, oid);
-                    if o.kind == 8 { idx = append_src(srcs, src_ids, o, oid); }
-                }
-                if idx >= 0 { prep.content_idxs.push(idx); }
-            } else if it.kind == 8 {
+            let mut it = c.items[i];
+            if it.kind == 9 { it = resolve_obj(doc, it.ival); }
+            if it.kind == 8 {
                 prep.content_idxs.push(append_src(srcs, src_ids, it, -1));
             }
             i = i + 1;
         }
     }
     prep.fonts = collect_fonts(doc, t, res, font_table, font_cache);
-    let xdict = dict_get(res, "XObject");
+    let xdict = resolve_if_ref(doc, dict_get(res, "XObject"));
     let mut i = 0;
     while i < xdict.keys.len() {
         let v = xdict.vals[i];
@@ -401,8 +401,7 @@ struct FontCacheEntry {
     src: Obj,   // inline font dict template (null for ref fonts)
 }
 
-// Structural equality for parsed PDF objects (refs compare by number/gen,
-// so object cycles through refs are leaves here and cannot loop).
+// Structural equality for parsed PDF objects.
 fn obj_eq(a: &Obj, b: &Obj) -> bool {
     if a.kind != b.kind || a.ival != b.ival || a.fval != b.fval
         || a.sval.len() != b.sval.len() || a.items.len() != b.items.len()
@@ -436,7 +435,7 @@ fn obj_eq(a: &Obj, b: &Obj) -> bool {
 fn collect_fonts(doc: &mut Pdf, t: &Tables, resources: &Obj,
                  font_table: &mut Vec<Font>, cache: &mut Vec<FontCacheEntry>) -> Vec<FontRef> {
     let mut out: Vec<FontRef> = Vec::new();
-    let fdict = dict_get(resources, "Font");
+    let fdict = resolve_if_ref(doc, dict_get(resources, "Font"));
     let mut i = 0;
     while i < fdict.keys.len() {
         let v = fdict.vals[i];
@@ -457,8 +456,7 @@ fn collect_fonts(doc: &mut Pdf, t: &Tables, resources: &Obj,
                 }
             }
         } else if v.kind == 7 {
-            // Inline dicts have no object number to key on; dedupe by
-            // structural equality against previously parsed inline dicts.
+            // Inline font dictionaries deduplicated by structure.
             let mut c = 0;
             while c < cache.len() {
                 if cache[c].id == -1 && obj_eq(&cache[c].src, &v) { idx = cache[c].idx; break; }
@@ -510,6 +508,7 @@ fn extract_all(doc: &mut Pdf, t: &Tables, order: &StructOrder, sel: &Vec<i64>,
     }
     let mut contents: Vec<Vec<u8>> = Vec::new();
     let mut font_lists: Vec<Vec<FontRef>> = Vec::new();
+    let mut page_boxes: Vec<[f64; 4]> = Vec::new();
     let mut xobj_lists: Vec<Vec<XObjPair>> = Vec::new();
     let mut i = 0;
     while i < preps.len() {
@@ -527,6 +526,7 @@ fn extract_all(doc: &mut Pdf, t: &Tables, order: &StructOrder, sel: &Vec<i64>,
             contents.push(out);
         }
         font_lists.push(prep.fonts);
+        page_boxes.push(prep.page_box);
         let mut pairs: Vec<XObjPair> = Vec::new();
         let mut j = 0;
         while j < prep.xobjs.len() {
@@ -539,7 +539,7 @@ fn extract_all(doc: &mut Pdf, t: &Tables, order: &StructOrder, sel: &Vec<i64>,
     let ctx = JobsCtx {
         contents: &contents, fonts: &font_lists, xobjs: &xobj_lists,
         font_table: &font_table,
-        tables: t, want_mcid: want_mcid,
+        tables: t, want_mcid: want_mcid, page_box: &page_boxes,
     };
     let mut results: Vec<PageResult> = Vec::new();
     if sequential {
@@ -553,7 +553,11 @@ fn extract_all(doc: &mut Pdf, t: &Tables, order: &StructOrder, sel: &Vec<i64>,
     while j < results.len() {
         let mut tx = results[j].text;
         if want_mcid && order.has_tree {
-            let structured = ordered_page_text(&results[j].mcids, order, nums[j]);
+            let mut structured = ordered_page_text(&results[j].mcids, order, nums[j]);
+            if results[j].untagged.len() > 0 {
+                if structured.len() > 0 { structured.push(10); }
+                structured.extend_from_slice(&results[j].untagged);
+            }
             if (structured.len() as i64) * 10 >= (tx.len() as i64) * 6 {
                 tx = structured;
             }

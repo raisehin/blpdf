@@ -1,49 +1,50 @@
-# BLPDF
+# BLPDF — Fast PDF Text Extraction in BuildLang
 
-A PDF text extractor written completely in **BuildLang 2.11.2** (`blpdf.bld`), built as a small Windows exe with `buildc.exe`.
+**BLPDF** is a dependency-free PDF text extraction library and CLI written entirely in
+[BuildLang](https://github.com/HarperZ9/buildlang) 2.11.2. It parses the PDF text layer
+with its own pure-BuildLang DEFLATE/zlib inflate implementation and extracts streams in
+parallel across CPU cores.
 
-- Pure text-layer extraction (no OCR, no external libraries, no DLLs).
-- Own pure-BuildLang DEFLATE / zlib inflate (stored, fixed Huffman, dynamic Huffman).
-- Parses PDF content streams: `BT`/`ET`, literal `(...)`, hex `<...>`, `Tj`, `TJ`, `'`, `"`, `Td`, `TD`, `T*`, `Tm`, PDFDocEncoding / WinAnsi to UTF-8.
-- Inflates and extracts streams in parallel across CPU cores.
-- This ONLY has streaming order support. 
+**Benchmark: 66.96 ms median** to extract 489,793 bytes of text from a 259-page,
+23 MB PDF (2 warm-ups + 25 timed runs, single machine).
 
-## Build
+No OCR. No external libraries. No DLLs. Just a ~100 KB Windows executable and one
+`.bld` source file.
 
-Requires the BuildLang compiler `buildc` 2.11.2 on your PATH (release builds are at https://github.com/HarperZ9/buildlang). There are no other dependencies.
+---
 
-```
-build.bat
-```
-or
-```
-buildc blpdf.bld -O 3 -o blpdf.exe
-```
+## Why BLPDF
 
-A prebuilt Windows `BLPDF.exe` is included, so you can run it without building.
+Most PDF text extractors either shell out to a heavyweight library, require a runtime,
+or bundle native dependencies. BLPDF is:
 
-## Run
-```
-BLPDF.exe <file.pdf>
-BLPDF.exe <file.pdf> -o <out.txt>
-```
+- **Pure BuildLang** — one source file, compiled with `buildc` to a native exe.
+- **Dependency-free** — includes its own DEFLATE/zlib inflate (stored, fixed Huffman,
+  dynamic Huffman blocks).
+- **Parallel** — inflates and extracts streams concurrently across all CPU cores.
+- **Small** — no third-party DLLs, no runtime, no install step.
+- **Portable** — single prebuilt `BLPDF.exe` included in the repo.
 
 ## Benchmark
 
-Baseten's *Inference Engineering* guide (`Inference Engineering.pdf`, 259 pages, 23.03 MB, https://www.baseten.co/inference-engineering/). 2 warm-up runs, then timed runs with `[System.Diagnostics.Stopwatch]`; medians shown. BLPDF uses all cores by default; `BUILD_PAR_THREADS=1` forces one thread. The BLPDF rows are medians of 25 runs on the same machine.
+Measured on [Baseten's *Inference Engineering* guide](https://www.baseten.co/inference-engineering/)
+(`Inference Engineering.pdf`, 259 pages, 23.03 MB) using `[System.Diagnostics.Stopwatch]`
+with 2 warm-up runs followed by timed runs. Medians shown.
 
-| Tool | Runs | Median (ms) |
-|---|---|---|
-| BLPDF (BuildLang, parallel) | 25 | **66.96** |
+| Tool | Runs | Median (ms) | Output |
+|---|---|---|---|
+| **BLPDF (BuildLang, parallel)** | 25 | **66.96** | 489,793 bytes |
+| BLPDF (`BUILD_PAR_THREADS=1`) | — | *pending* | — |
+| zpdf | — | *pending re-measurement* | — |
 
-Repeated 25-run medians on the same machine: 66.90 ms, 67.11 ms, 66.96 ms. Output: BLPDF 489,793 bytes. (The historical zpdf comparison was measured against an older build with different output and has been removed pending re-measurement.)
+Repeated 25-run medians on the same machine: **66.90 ms**, **67.11 ms**, **66.96 ms**.
 
-Reproduce: `powershell -ExecutionPolicy Bypass -File bench.ps1 -Pdf "<path to Inference Engineering.pdf or any pdf>" -Runs 25`
+> The zpdf row is pending re-measurement on the current build under identical
+> conditions (same machine, same PDF, same run count). The historical numbers were
+> taken against an older build with different output and are intentionally not
+> republished until both tools are benchmarked side by side.
 
-## Files
-- `blpdf.bld` — full BuildLang source (inflate + PDF parser + CLI), assembled from `inflate.bld` and `blpdf_core.bld`.
-- `inflate.bld` — pure BuildLang DEFLATE/zlib inflate implementation.
-- `blpdf_core.bld` — PDF stream scanner and content-stream text parser.
-- `blpdf.exe` — prebuilt Windows binary.
-- `build.bat` — compiles `blpdf.exe` with `-O 3`.
-- `bench.ps1` — timing script (`-Pdf <file.pdf>`, optional `-Runs <n>`).
+Reproduce:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File bench.ps1 -Pdf "<path to any pdf>" -Runs 25
