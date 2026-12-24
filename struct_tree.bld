@@ -1,0 +1,109 @@
+// Tagged PDF structure tree (PDF/UA) and MCID reading order.
+
+struct StructOrder {
+    pages: Vec<i64>,
+    mcids: Vec<i64>,
+    levels: Vec<i64>,
+    has_tree: bool,
+}
+
+fn new_struct_order() -> StructOrder {
+    return StructOrder { pages: Vec::new(), mcids: Vec::new(), levels: Vec::new(), has_tree: false };
+}
+
+fn heading_level(name: &Vec<u8>) -> i64 {
+    let s = String::from_utf8_lossy(name);
+    if eq_name(name, "H1") { return 1; }
+    if eq_name(name, "H2") { return 2; }
+    if eq_name(name, "H3") { return 3; }
+    if eq_name(name, "H4") { return 4; }
+    if eq_name(name, "H5") { return 5; }
+    if eq_name(name, "H6") { return 6; }
+    return 0;
+}
+
+fn walk_struct(doc: &mut Pdf, o: &Obj, cur_page: i64, level: i64, order: &mut StructOrder, depth: i32) {
+    if depth > 64 { return; }
+    if o.kind == 9 {
+        let r = resolve_obj(doc, o.ival);
+        walk_struct(doc, &r, cur_page, level, order, depth + 1);
+        return;
+    }
+    if o.kind == 2 {
+        if cur_page > 0 {
+            order.pages.push(cur_page);
+            order.mcids.push(o.ival);
+            order.levels.push(level);
+        }
+        return;
+    }
+    if o.kind == 6 {
+        let mut i = 0;
+        while i < o.items.len() {
+            walk_struct(doc, &o.items[i], cur_page, level, order, depth + 1);
+            i = i + 1;
+        }
+        return;
+    }
+    if o.kind != 7 { return; }
+    let typ = dict_get(o, "Type");
+    let s = dict_get(o, "S");
+    if eq_name(&typ.sval, "Artifact") || eq_name(&s.sval, "Artifact") { return; }
+    let pg = dict_get(o, "Pg");
+    let page = if pg.kind == 9 { pg.ival } else { cur_page };
+    let lv = if heading_level(&s.sval) > 0 { heading_level(&s.sval) } else { level };
+    let mcid = dict_get(o, "MCID");
+    if eq_name(&typ.sval, "MCR") || mcid.kind == 2 {
+        if mcid.kind == 2 && page > 0 {
+            order.pages.push(page);
+            order.mcids.push(mcid.ival);
+            order.levels.push(lv);
+        }
+        return;
+    }
+    let k = dict_get(o, "K");
+    if k.kind != 0 { walk_struct(doc, &k, page, lv, order, depth + 1); }
+}
+
+fn parse_struct_tree(doc: &mut Pdf) -> StructOrder {
+    let mut order = new_struct_order();
+    let root = resolve_obj(doc, dict_get(&doc.trailer, "Root").ival);
+    let st = resolve_obj(doc, dict_get(&root, "StructTreeRoot").ival);
+    if st.kind != 7 { return order; }
+    order.has_tree = true;
+    let k = dict_get(&st, "K");
+    if k.kind != 0 { walk_struct(doc, &k, 0, 0, &mut order, 0); }
+    return order;
+}
+
+// Build text in structure order for one page using MCID buffers from the interpreter.
+fn ordered_page_text(mcids: &Vec<Vec<u8>>, order: &StructOrder, page_num: i64) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    let mut found = false;
+    while i < order.pages.len() {
+        if order.pages[i] == page_num {
+            let m = order.mcids[i];
+            if m >= 0 && m < (mcids.len() as i64) {
+                let s = mcids[m as usize];
+                if s.len() > 0 {
+                    if out.len() > 0 { out.push(10); }
+                    out.extend_from_slice(&s);
+                    found = true;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if !found { return Vec::new(); }
+    return out;
+}
+
+fn heading_level_for_mcid(order: &StructOrder, page_num: i64, mcid: i64) -> i64 {
+    let mut i = 0;
+    while i < order.pages.len() {
+        if order.pages[i] == page_num && order.mcids[i] == mcid { return order.levels[i]; }
+        i = i + 1;
+    }
+    return 0;
+}

@@ -34,11 +34,9 @@ Baseten's *Inference Engineering* guide (`Inference Engineering.pdf`, 259 pages,
 
 | Tool | Runs | Median (ms) |
 |---|---|---|
-| zpdf (Zig) | 3 | **667.16** |
-| bpdf (BuildLang, parallel) | 25 | **50.56** |
-| bpdf (BuildLang, 1 thread) | 25 | **86.79** |
+| bpdf (BuildLang, parallel) | 25 | **66.96** |
 
-bpdf is **13.20x faster** than zpdf across cores (**7.69x** on one thread). Output: zpdf 332,845 bytes; bpdf 348,771 bytes.
+Repeated 25-run medians on the same machine: 66.90 ms, 67.11 ms, 66.96 ms. Output: bpdf 489,793 bytes. (The historical zpdf comparison was measured against an older build with different output and has been removed pending re-measurement.)
 
 Reproduce: `powershell -ExecutionPolicy Bypass -File bench.ps1 -Pdf "<path to Inference Engineering.pdf or any pdf>" -Runs 25`
 

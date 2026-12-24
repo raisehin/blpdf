@@ -1,0 +1,54 @@
+// Standalone inflate test harness, moved out of inflate.bld so the
+// library file has no main() and assemble.sh can cat it whole.
+// Build: cat inflate.bld tests/inflate_main.bld > <tmp>/inflate_test.bld
+//        buildc <tmp>/inflate_test.bld -O 2 -o inflate_test.exe
+// Run:   inflate_test.exe [input.zlib [expected-output]]
+// (with no args it inflates its embedded test blob)
+fn main() ~ Console + FileSystem + Environment {
+    // Embedded zlib test blob (368 bytes of repeated ASCII text, level 9).
+    let mut embedded: Vec<u8> = Vec::new();
+    embedded.push(120); embedded.push(218); embedded.push(243); embedded.push(72); embedded.push(205);
+    embedded.push(201); embedded.push(201); embedded.push(87); embedded.push(72); embedded.push(43);
+    embedded.push(202); embedded.push(207); embedded.push(85); embedded.push(40); embedded.push(40);
+    embedded.push(45); embedded.push(74); embedded.push(85); embedded.push(112); embedded.push(42);
+    embedded.push(205); embedded.push(204); embedded.push(73); embedded.push(241); embedded.push(73);
+    embedded.push(204); embedded.push(75); embedded.push(87); embedded.push(200); embedded.push(204);
+    embedded.push(75); embedded.push(203); embedded.push(73); embedded.push(44); embedded.push(73);
+    embedded.push(85); embedded.push(84); embedded.push(48); embedded.push(48); embedded.push(52);
+    embedded.push(50); embedded.push(54); embedded.push(49); embedded.push(53); embedded.push(51);
+    embedded.push(183); embedded.push(176); embedded.push(84); embedded.push(240); embedded.push(24);
+    embedded.push(85); embedded.push(77); embedded.push(161); embedded.push(106); embedded.push(0);
+    embedded.push(159); embedded.push(131); embedded.push(117); embedded.push(57);
+
+    let ac: i32 = args_count();
+    let mut z: Vec<u8> = embedded;
+    if ac > 1 {
+        z = read_file_bytes(args_get(1));
+    }
+    let out: Vec<u8> = inflate_zlib(&z, 0, z.len());
+    println!("inflated_len={}", out.len());
+    println!("adler32={}", adler32(&out));
+
+    if ac > 2 {
+        let expected: Vec<u8> = read_file_bytes(args_get(2));
+        if expected.len() != out.len() {
+            println!("MISMATCH len got={} want={}", out.len(), expected.len());
+            return;
+        }
+        let mut i: usize = 0;
+        while i < expected.len() {
+            if out[i] != expected[i] {
+                println!("MISMATCH byte at {} got={} want={}", i, out[i], expected[i]);
+                return;
+            }
+            i += 1;
+        }
+        println!("MATCH byte-exact {} bytes", out.len());
+    } else {
+        let mut i: usize = 0;
+        while i < out.len() && i < 32 {
+            println!("byte[{}]={}", i, out[i]);
+            i += 1;
+        }
+    }
+}

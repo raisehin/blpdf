@@ -1,0 +1,265 @@
+// PDF stream filters: Flate/zlib, ASCII85, ASCIIHex, LZW, RunLength, predictors.
+
+fn decode_ascii_hex(data: &Vec<u8>, s: usize, e: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut hi: i32 = -1;
+    let mut i = s;
+    while i < e && data[i] != 62 {
+        let c = data[i];
+        if !is_ws(c) {
+            let v = hex_val(c);
+            if v >= 0 {
+                if hi < 0 { hi = v; }
+                else {
+                    out.push(((hi * 16) + v) as u8);
+                    hi = -1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if hi >= 0 { out.push((hi * 16) as u8); }
+    return out;
+}
+
+fn decode_ascii85(data: &Vec<u8>, s: usize, e: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut tuple: i64 = 0;
+    let mut count: i32 = 0;
+    let mut i = s;
+    if i + 1 < e && data[i] == 60 && data[i + 1] == 126 { i = i + 2; }
+    while i < e {
+        let c = data[i];
+        i = i + 1;
+        if c == 126 && i < e && data[i] == 62 { break; }
+        if is_ws(c) { continue; }
+        if c == 122 { // 'z'
+            if count != 0 { return Vec::new(); }
+            out.push(0); out.push(0); out.push(0); out.push(0);
+            continue;
+        }
+        if c >= 33 && c <= 117 {
+            tuple = tuple * 85 + ((c - 33) as i64);
+            count = count + 1;
+            if count == 5 {
+                out.push(((tuple >> 24) & 255) as u8);
+                out.push(((tuple >> 16) & 255) as u8);
+                out.push(((tuple >> 8) & 255) as u8);
+                out.push((tuple & 255) as u8);
+                tuple = 0;
+                count = 0;
+            }
+            continue;
+        }
+        if c == 126 { continue; }
+    }
+    if count > 1 {
+        let mut k = count;
+        while k < 5 {
+            tuple = tuple * 85 + 84;
+            k = k + 1;
+        }
+        let nb = count - 1;
+        let bytes: Vec<u8> = Vec::new();
+        let b0 = ((tuple >> 24) & 255) as u8;
+        let b1 = ((tuple >> 16) & 255) as u8;
+        let b2 = ((tuple >> 8) & 255) as u8;
+        let b3 = (tuple & 255) as u8;
+        if nb >= 1 { out.push(b0); }
+        if nb >= 2 { out.push(b1); }
+        if nb >= 3 { out.push(b2); }
+        if nb >= 4 { out.push(b3); }
+    }
+    return out;
+}
+
+fn decode_runlength(data: &Vec<u8>, s: usize, e: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = s;
+    while i < e {
+        let b = data[i] as i32;
+        i = i + 1;
+        if b == 128 { break; }
+        if b < 128 {
+            let mut n = b + 1;
+            while n > 0 && i < e {
+                out.push(data[i]);
+                i = i + 1;
+                n = n - 1;
+            }
+        } else {
+            if i >= e { break; }
+            let v = data[i];
+            i = i + 1;
+            let mut n = 257 - b;
+            while n > 0 {
+                out.push(v);
+                n = n - 1;
+            }
+        }
+    }
+    return out;
+}
+
+// LZW with MSB-first codes, early change / late change variants.
+fn decode_lzw(data: &Vec<u8>, s: usize, e: usize, early_change: i32) -> Vec<u8> {
+    let mut entries: Vec<Vec<u8>> = Vec::new();
+    let mut k = 0;
+    while k < 258 {
+        let mut one: Vec<u8> = Vec::new();
+        if k < 256 { one.push(k as u8); }
+        entries.push(one);
+        k = k + 1;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut bitpos: i64 = 0;
+    let total_bits = ((e - s) as i64) * 8;
+    let mut code_size: i32 = 9;
+    let mut prev: Vec<u8> = Vec::new();
+
+    loop {
+        if bitpos + (code_size as i64) > total_bits { break; }
+        let mut code: i32 = 0;
+        let mut b = 0;
+        while b < code_size {
+            let bp = bitpos + (b as i64);
+            let byte = data[s + ((bp / 8) as usize)];
+            let bit = (byte >> (7 - (bp % 8))) & 1;
+            code = (code << 1) | (bit as i32);
+            b = b + 1;
+        }
+        bitpos = bitpos + (code_size as i64);
+        if code == 256 {
+            entries = Vec::new();
+            k = 0;
+            while k < 258 {
+                let mut one: Vec<u8> = Vec::new();
+                if k < 256 { one.push(k as u8); }
+                entries.push(one);
+                k = k + 1;
+            }
+            code_size = 9;
+            prev = Vec::new();
+            continue;
+        }
+        if code == 257 { break; }
+        let mut entry: Vec<u8> = Vec::new();
+        if code < (entries.len() as i32) {
+            entry.extend_from_slice(&entries[code as usize]);
+        } else if code == (entries.len() as i32) && prev.len() > 0 {
+            entry.extend_from_slice(&prev);
+            entry.push(prev[0]);
+        } else { break; }
+        out.extend_from_slice(&entry);
+        if prev.len() > 0 {
+            let mut ne: Vec<u8> = Vec::new();
+            ne.extend_from_slice(&prev);
+            ne.push(entry[0]);
+            entries.push(ne);
+            let limit = if early_change == 1 { (1 << code_size) - 1 } else { 1 << code_size };
+            if (entries.len() as i32) >= limit && code_size < 12 { code_size = code_size + 1; }
+        }
+        prev = entry;
+    }
+    return out;
+}
+
+fn paeth(a: i32, b: i32, c: i32) -> i32 {
+    let p = a + b - c;
+    let pa = if p > a { p - a } else { a - p };
+    let pb = if p > b { p - b } else { b - p };
+    let pc = if p > c { p - c } else { c - p };
+    if pa <= pb && pa <= pc { a }
+    else if pb <= pc { b }
+    else { c }
+}
+
+fn apply_predictor(data: &Vec<u8>, predictor: i32, columns: i32, colors: i32, bpc: i32) -> Vec<u8> {
+    if predictor <= 1 { return data; }
+    let cc = if colors > 0 { colors } else { 1 };
+    let cb = if bpc > 0 { bpc } else { 8 };
+    let cols = if columns > 0 { columns } else { 1 };
+    let mut out: Vec<u8> = Vec::new();
+    if predictor == 2 {
+        let bpr = cols * cc * (cb / 8);
+        if bpr <= 0 { return data; }
+        let mut i = 0;
+        while i < data.len() {
+            let mut j = 0;
+            while j < bpr && i + j < data.len() {
+                let left = if j >= cc { out[out.len() - cc] as i32 } else { 0 };
+                out.push(((data[i + j] as i32 + left) & 255) as u8);
+                j = j + 1;
+            }
+            i = i + bpr;
+        }
+        return out;
+    }
+    if predictor >= 10 && predictor <= 15 {
+        let pixel_bits = cc * cb;
+        let bpp = (pixel_bits + 7) / 8;
+        let row_bytes = (cols * pixel_bits + 7) / 8;
+        let stride = row_bytes + 1;
+        let mut prev: Vec<u8> = Vec::new();
+        let mut k = 0;
+        while k < row_bytes { prev.push(0); k = k + 1; }
+        let mut i = 0;
+        while i + stride <= data.len() {
+            let mode = data[i] as i32;
+            let mut j = 0;
+            let mut cur: Vec<u8> = Vec::new();
+            while j < row_bytes {
+                let raw = data[i + 1 + j] as i32;
+                let left = if j >= bpp { cur[j - bpp] as i32 } else { 0 };
+                let up = prev[j] as i32;
+                let ul = if j >= bpp { prev[j - bpp] as i32 } else { 0 };
+                let v = if mode == 0 { raw }
+                    else if mode == 1 { (raw + left) & 255 }
+                    else if mode == 2 { (raw + up) & 255 }
+                    else if mode == 3 { (raw + ((left + up) / 2)) & 255 }
+                    else if mode == 4 { (raw + paeth(left, up, ul)) & 255 }
+                    else { raw };
+                cur.push(v as u8);
+                j = j + 1;
+            }
+            out.extend_from_slice(&cur);
+            prev = cur;
+            i = i + stride;
+        }
+        return out;
+    }
+    return data;
+}
+
+fn eq_name(a: &Vec<u8>, b: str) -> bool {
+    let mut i = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] != (b[i] as u8) { return false; }
+        i = i + 1;
+    }
+    return i == a.len() && i == b.len();
+}
+
+// Decode one filter stage given its name (without leading slash) and DecodeParms dict fields.
+fn decode_filter_stage(data: &Vec<u8>, s: usize, e: usize, name: &Vec<u8>,
+                       predictor: i32, columns: i32, colors: i32, bpc: i32, early: i32) -> Vec<u8> {
+    let mut d: Vec<u8> = slice_bytes(data, s, e);
+    if eq_name(name, "ASCII85Decode") || eq_name(name, "A85") {
+        d = decode_ascii85(&d, 0, d.len());
+    } else if eq_name(name, "ASCIIHexDecode") || eq_name(name, "AHx") {
+        d = decode_ascii_hex(&d, 0, d.len());
+    } else if eq_name(name, "RunLengthDecode") || eq_name(name, "RL") {
+        d = decode_runlength(&d, 0, d.len());
+    } else if eq_name(name, "LZWDecode") || eq_name(name, "LZW") {
+        d = decode_lzw(&d, 0, d.len(), early);
+    } else if eq_name(name, "FlateDecode") || eq_name(name, "Fl") {
+        let is_zlib = d.len() > 2 && (d[0] & 15) == 8 && ((((d[0] as i32) * 256) + (d[1] as i32)) % 31 == 0);
+        if is_zlib {
+            d = inflate_zlib(&d, 0, d.len());
+        } else {
+            d = inflate_raw(&d, 0, d.len());
+        }
+        if predictor > 1 { d = apply_predictor(&d, predictor, columns, colors, bpc); }
+    }
+    return d;
+}

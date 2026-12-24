@@ -1,0 +1,808 @@
+// bpdf CLI: extract, info, search, bench, help.
+
+extern "C" {
+    fn putchar(c: i32) -> i32 ~ Foreign;
+}
+
+fn write_stdout_bytes(data: &Vec<u8>) ~ Foreign {
+    let mut i = 0;
+    while i < data.len() {
+        putchar(data[i] as i32);
+        i = i + 1;
+    }
+}
+
+fn writeln_raw(data: &Vec<u8>) ~ Foreign {
+    write_stdout_bytes(data);
+    putchar(10);
+}
+
+struct Options {
+    command: str,
+    pdf: str,
+    out: str,
+    pages: str,
+    format: i32, // 0=text,1=json,2=markdown
+    mode: i32,   // 0=default,1=strict,2=permissive
+    sequential: bool,
+    runs: i64,
+    pattern: str,
+}
+
+fn default_options() -> Options {
+    return Options {
+        command: "extract", pdf: "", out: "", pages: "", format: 0,
+        mode: 0, sequential: false, runs: 3, pattern: "",
+    };
+}
+
+fn print_usage() ~ Console {
+    println!("bpdf - PDF text extraction (BuildLang)");
+    println!("");
+    println!("Usage: bpdf <command> [options] <input.pdf>");
+    println!("");
+    println!("Commands:");
+    println!("  extract     Extract text (default; like `bpdf file.pdf`)");
+    println!("  info        Show document information");
+    println!("  search      Search text across all pages: search <pattern> <file.pdf>");
+    println!("  bench       Benchmark extraction performance");
+    println!("  help        Show this help");
+    println!("");
+    println!("Options:");
+    println!("  -o FILE           Output to file (default: stdout)");
+    println!("  -p PAGES          Page range, e.g. \"1-10\" or \"1,3,5\"");
+    println!("  -f, --format      Output format: text, json, or markdown");
+    println!("  -m, --markdown    Shortcut for markdown");
+    println!("      --json        Shortcut for json");
+    println!("      --sequential  Disable parallel extraction");
+    println!("      --strict      Fail on parse errors");
+    println!("      --permissive  Continue past all errors");
+    println!("      --runs N      Benchmark run count (default 3)");
+    println!("  -h, --help        Show this help");
+}
+
+fn option_takes_value(s: str) -> bool {
+    return s == "-o" || s == "-p" || s == "-f" || s == "--format" || s == "--runs";
+}
+
+fn parse_options(argc: i64) -> Options ~ Console + Environment + Process {
+    let mut o = default_options();
+    let mut i = 1;
+    let mut positional: Vec<str> = Vec::new();
+    let cmds = mk("extract");
+    while i < argc {
+        let a = args_get(i as usize);
+        if a == "-h" || a == "--help" {
+            o.command = "help";
+            return o;
+        } else if a == "-o" || a == "-p" || a == "-f" || a == "--format" || a == "--runs" {
+            let mut v = "";
+            if i + 1 < argc { i = i + 1; v = args_get(i as usize); }
+            if a == "-o" { o.out = v; }
+            else if a == "-p" { o.pages = v; }
+            else if a == "--runs" {
+                let mut n: i64 = 0;
+                let mut k = 0;
+                while k < v.len() && v[k] >= 48 && v[k] <= 57 {
+                    n = n * 10 + (v[k] as i64 - 48);
+                    k = k + 1;
+                }
+                if n > 0 { o.runs = n; }
+            } else {
+                if v == "text" || v == "txt" { o.format = 0; }
+                else if v == "json" { o.format = 1; }
+                else if v == "markdown" || v == "md" { o.format = 2; }
+                else {
+                    println!("Unknown format: {}. Use text, json, or markdown.", v);
+                    exit(1);
+                }
+            }
+        } else if a == "-m" || a == "--markdown" {
+            o.format = 2;
+        } else if a == "--json" {
+            o.format = 1;
+        } else if a == "--sequential" {
+            o.sequential = true;
+        } else if a == "--strict" {
+            o.mode = 1;
+        } else if a == "--permissive" {
+            o.mode = 2;
+        } else if a == "extract" || a == "info" || a == "search" || a == "bench" || a == "help" {
+            if i == 1 || (o.command == "extract" && positional.len() == 0) { o.command = a; }
+            else { positional.push(a); }
+        } else {
+            positional.push(a);
+        }
+        i = i + 1;
+    }
+    if o.command == "help" { return o; }
+    if o.command == "search" {
+        if positional.len() != 2 || positional[0] == "" {
+            println!("Error: search requires a pattern and an input file: search <pattern> <file.pdf>");
+            print_usage();
+            exit(1);
+        }
+        o.pattern = positional[0];
+        o.pdf = positional[1];
+    } else if positional.len() >= 1 {
+        o.pdf = positional[0];
+    }
+    if o.pdf == "" {
+        println!("Error: No input file specified");
+        print_usage();
+        exit(1);
+    }
+    return o;
+}
+
+fn page_range_error(spec: str, msg: str) ~ Console + Environment + Process {
+    println!("Error: invalid page range '{}': {}", spec, msg);
+    exit(1);
+}
+
+// Parse page range like "1-10,3,5", 1-based inclusive; empty = all pages.
+// A range end past the last page is clamped; single pages and range starts
+// must exist, ranges must not descend, tokens must be well-formed, and no
+// page may be selected twice. Anything else is a fatal error, not silence.
+fn parse_page_range(spec: str, npages: i64) -> Vec<i64> ~ Console + Environment + Process {
+    let mut res: Vec<i64> = Vec::new();
+    if spec == "" {
+        let mut i = 1;
+        while i <= npages { res.push(i); i = i + 1; }
+        return res;
+    }
+    if npages <= 0 { page_range_error(spec, "document has no pages"); }
+    let mut i = 0;
+    let mut expect_page = true;
+    while i < spec.len() {
+        while i < spec.len() && spec[i] == 32 { i = i + 1; }
+        if i >= spec.len() { break; }
+        if !expect_page {
+            if spec[i] != 44 { page_range_error(spec, "expected ',' between pages"); }
+            i = i + 1;
+            expect_page = true;
+            continue;
+        }
+        if spec[i] < 48 || spec[i] > 57 { page_range_error(spec, "expected a page number"); }
+        let mut a: i64 = 0;
+        while i < spec.len() && spec[i] >= 48 && spec[i] <= 57 {
+            if a > 100000000 { page_range_error(spec, "page number out of range"); }
+            a = a * 10 + (spec[i] as i64 - 48);
+            i = i + 1;
+        }
+        while i < spec.len() && spec[i] == 32 { i = i + 1; }
+        let mut b = a;
+        let mut open = false;
+        if i < spec.len() && spec[i] == 45 {
+            i = i + 1;
+            while i < spec.len() && spec[i] == 32 { i = i + 1; }
+            if i < spec.len() && spec[i] >= 48 && spec[i] <= 57 {
+                b = 0;
+                while i < spec.len() && spec[i] >= 48 && spec[i] <= 57 {
+                    if b > 100000000 { page_range_error(spec, "page number out of range"); }
+                    b = b * 10 + (spec[i] as i64 - 48);
+                    i = i + 1;
+                }
+            } else { open = true; }
+        }
+        if a < 1 || a > npages { page_range_error(spec, "page out of range"); }
+        if open { b = npages; }
+        if b < a { page_range_error(spec, "descending page range"); }
+        if b > npages { b = npages; }
+        let mut p = a;
+        while p <= b {
+            let mut k = 0;
+            while k < res.len() {
+                if res[k] == p { page_range_error(spec, "duplicate page"); }
+                k = k + 1;
+            }
+            res.push(p);
+            p = p + 1;
+        }
+        expect_page = false;
+    }
+    if expect_page { page_range_error(spec, "expected a page number"); }
+    if res.len() == 0 { page_range_error(spec, "no pages selected"); }
+    return res;
+}
+
+fn json_escape(s: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        if c == 34 { out.push(92); out.push(34); }
+        else if c == 92 { out.push(92); out.push(92); }
+        else if c == 10 { out.push(92); out.push(110); }
+        else if c == 13 { out.push(92); out.push(114); }
+        else if c == 9 { out.push(92); out.push(116); }
+        else if c < 32 { out.push(32); }
+        else { out.push(c); }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn lower_ascii(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+fn find_ci(hay: &Vec<u8>, needle: &Vec<u8>) -> bool {
+    if needle.len() == 0 { return false; }
+    let mut i = 0;
+    while i + needle.len() <= hay.len() {
+        let mut j = 0;
+        let mut ok = true;
+        while j < needle.len() {
+            if lower_ascii(hay[i + j]) != lower_ascii(needle[j]) { ok = false; break; }
+            j = j + 1;
+        }
+        if ok { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Per-page preparation in two stages: sequentially resolve every stream
+// object (contents + form XObjects), dedupe by object number, collect font
+// lists; then inflate the unique streams in parallel (see extract_all).
+struct XObjSrc {
+    name: Vec<u8>,
+    idx: i64, // index into the decoded-stream list
+    fonts: Vec<FontRef>,
+}
+
+struct PagePrep {
+    content_idxs: Vec<i64>,
+    fonts: Vec<FontRef>,
+    xobjs: Vec<XObjSrc>,
+}
+
+struct DecodeCtx<'a> {
+    srcs: &'a Vec<Obj>,
+    doc: &'a Pdf,
+}
+
+fn decode_stream(ctx: &DecodeCtx, idx: i64) -> Vec<u8> {
+    return stream_bytes(ctx.doc, &ctx.srcs[idx as usize]);
+}
+
+fn find_id(ids: &Vec<i64>, oid: i64) -> i64 {
+    let mut i = 0;
+    while i < ids.len() {
+        if ids[i] == oid { return i as i64; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn append_src(srcs: &mut Vec<Obj>, src_ids: &mut Vec<i64>, o: Obj, oid: i64) -> i64 {
+    let idx = srcs.len() as i64;
+    srcs.push(o);
+    src_ids.push(oid);
+    return idx;
+}
+
+// Cheap subtype probe for an XObject stream: scan only the dict head in the
+// raw file bytes (streams are never in ObjStm, so the xref offset is direct).
+// 1 = /Subtype /Form, 0 = some other subtype, -1 = unknown (fall back to
+// full resolve). Avoids parsing/copying large image streams just to skip them.
+fn xobject_is_form(doc: &Pdf, oid: i64) -> i64 {
+    if oid <= 0 || (oid as usize) >= doc.xref.len() { return -1; }
+    let e = doc.xref[oid as usize];
+    if e.kind != 1 { return -1; }
+    let data = doc.data;
+    let start = e.a as usize;
+    if start >= data.len() { return -1; }
+    let sp = find_word(data, &mk("stream"), start);
+    if sp < 0 { return -1; }
+    let head_end = sp as usize;
+    if head_end < start || head_end - start > 65536 { return -1; }
+    let mut i = start;
+    let mut found: i64 = -1;
+    while i + 8 <= head_end {
+        if data[i] == 47 && data[i + 1] == 83 && data[i + 2] == 117 && data[i + 3] == 98
+            && data[i + 4] == 116 && data[i + 5] == 121 && data[i + 6] == 112 && data[i + 7] == 101 {
+            found = (i + 8) as i64;
+            break;
+        }
+        i = i + 1;
+    }
+    if found < 0 { return -1; }
+    let mut j = found as usize;
+    while j < head_end && is_ws(data[j]) { j = j + 1; }
+    if j >= head_end || data[j] != 47 { return -1; }
+    j = j + 1;
+    let mut name: Vec<u8> = Vec::new();
+    while j < head_end && !is_ws(data[j]) && !is_delim(data[j]) { name.push(data[j]); j = j + 1; }
+    if name.len() == 4 && name[0] == 70 && name[1] == 111 && name[2] == 114 && name[3] == 109 { return 1; }
+    return 0;
+}
+
+fn collect_prep(doc: &mut Pdf, t: &Tables, page: &Obj, res: &Obj,
+                font_table: &mut Vec<Font>, font_cache: &mut Vec<FontCacheEntry>,
+                srcs: &mut Vec<Obj>, src_ids: &mut Vec<i64>,
+                form_font_ids: &mut Vec<i64>, form_fonts: &mut Vec<Vec<FontRef>>) -> PagePrep {
+    let mut prep = PagePrep { content_idxs: Vec::new(), fonts: Vec::new(), xobjs: Vec::new() };
+    let c = dict_get(page, "Contents");
+    if c.kind == 9 {
+        let oid = c.ival;
+        let mut idx = find_id(src_ids, oid);
+        if idx < 0 {
+            let o = resolve_obj(doc, oid);
+            if o.kind == 8 { idx = append_src(srcs, src_ids, o, oid); }
+        }
+        if idx >= 0 { prep.content_idxs.push(idx); }
+    } else if c.kind == 8 {
+        prep.content_idxs.push(append_src(srcs, src_ids, c, -1));
+    } else if c.kind == 6 {
+        let mut i = 0;
+        while i < c.items.len() {
+            let it = c.items[i];
+            if it.kind == 9 {
+                let oid = it.ival;
+                let mut idx = find_id(src_ids, oid);
+                if idx < 0 {
+                    let o = resolve_obj(doc, oid);
+                    if o.kind == 8 { idx = append_src(srcs, src_ids, o, oid); }
+                }
+                if idx >= 0 { prep.content_idxs.push(idx); }
+            } else if it.kind == 8 {
+                prep.content_idxs.push(append_src(srcs, src_ids, it, -1));
+            }
+            i = i + 1;
+        }
+    }
+    prep.fonts = collect_fonts(doc, t, res, font_table, font_cache);
+    let xdict = dict_get(res, "XObject");
+    let mut i = 0;
+    while i < xdict.keys.len() {
+        let v = xdict.vals[i];
+        let oid = if v.kind == 9 { v.ival } else { -1 };
+        if oid >= 0 && find_id(src_ids, oid) < 0 && xobject_is_form(doc, oid) == 0 {
+            i = i + 1;
+            continue;
+        }
+        let mut sidx: i64 = -1;
+        let mut fidx: i64 = -1;
+        if oid >= 0 {
+            sidx = find_id(src_ids, oid);
+            fidx = find_id(form_font_ids, oid);
+        }
+        if sidx >= 0 && fidx >= 0 {
+            prep.xobjs.push(XObjSrc { name: xdict.keys[i], idx: sidx, fonts: form_fonts[fidx as usize] });
+        } else {
+            let xo = if v.kind == 9 { resolve_obj(doc, oid) } else { v };
+            if xo.kind == 8 && eq_name(&dict_get(&xo, "Subtype").sval, "Form") {
+                let mut fonts: Vec<FontRef> = Vec::new();
+                if fidx >= 0 {
+                    fonts = form_fonts[fidx as usize];
+                } else {
+                    let sr = resolve_if_ref(doc, dict_get(&xo, "Resources"));
+                    let use_res = if sr.kind == 7 { sr } else { *res };
+                    fonts = collect_fonts(doc, t, &use_res, font_table, font_cache);
+                    if oid >= 0 {
+                        form_font_ids.push(oid);
+                        form_fonts.push(fonts);
+                    }
+                }
+                if sidx < 0 { sidx = append_src(srcs, src_ids, xo, oid); }
+                prep.xobjs.push(XObjSrc { name: xdict.keys[i], idx: sidx, fonts: fonts });
+            }
+        }
+        i = i + 1;
+    }
+    return prep;
+}
+
+struct FontCacheEntry {
+    id: i64,    // object number for ref fonts, -1 for inline dicts
+    idx: i64,
+    src: Obj,   // inline font dict template (null for ref fonts)
+}
+
+// Structural equality for parsed PDF objects (refs compare by number/gen,
+// so object cycles through refs are leaves here and cannot loop).
+fn obj_eq(a: &Obj, b: &Obj) -> bool {
+    if a.kind != b.kind || a.ival != b.ival || a.fval != b.fval
+        || a.sval.len() != b.sval.len() || a.items.len() != b.items.len()
+        || a.keys.len() != b.keys.len() || a.vals.len() != b.vals.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.sval.len() {
+        if a.sval[i] != b.sval[i] { return false; }
+        i = i + 1;
+    }
+    let mut j = 0;
+    while j < a.items.len() {
+        if !obj_eq(&a.items[j], &b.items[j]) { return false; }
+        j = j + 1;
+    }
+    let mut k = 0;
+    while k < a.keys.len() {
+        if a.keys[k].len() != b.keys[k].len() { return false; }
+        let mut m = 0;
+        while m < a.keys[k].len() {
+            if a.keys[k][m] != b.keys[k][m] { return false; }
+            m = m + 1;
+        }
+        if !obj_eq(&a.vals[k], &b.vals[k]) { return false; }
+        k = k + 1;
+    }
+    return true;
+}
+
+fn collect_fonts(doc: &mut Pdf, t: &Tables, resources: &Obj,
+                 font_table: &mut Vec<Font>, cache: &mut Vec<FontCacheEntry>) -> Vec<FontRef> {
+    let mut out: Vec<FontRef> = Vec::new();
+    let fdict = dict_get(resources, "Font");
+    let mut i = 0;
+    while i < fdict.keys.len() {
+        let v = fdict.vals[i];
+        let mut idx: i64 = -1;
+        if v.kind == 9 {
+            let oid = v.ival;
+            let mut c = 0;
+            while c < cache.len() {
+                if cache[c].id == oid { idx = cache[c].idx; break; }
+                c = c + 1;
+            }
+            if idx < 0 {
+                let fo = resolve_obj(doc, oid);
+                if fo.kind == 7 {
+                    idx = font_table.len() as i64;
+                    font_table.push(parse_font_encoding(doc, t, &fo));
+                    cache.push(FontCacheEntry { id: oid, idx: idx, src: obj_null() });
+                }
+            }
+        } else if v.kind == 7 {
+            // Inline dicts have no object number to key on; dedupe by
+            // structural equality against previously parsed inline dicts.
+            let mut c = 0;
+            while c < cache.len() {
+                if cache[c].id == -1 && obj_eq(&cache[c].src, &v) { idx = cache[c].idx; break; }
+                c = c + 1;
+            }
+            if idx < 0 {
+                idx = font_table.len() as i64;
+                font_table.push(parse_font_encoding(doc, t, &v));
+                cache.push(FontCacheEntry { id: -1, idx: idx, src: v });
+            }
+        }
+        if idx >= 0 {
+            out.push(FontRef { name: fdict.keys[i], idx: idx });
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// Prepare and run all selected pages, optionally in parallel.
+fn extract_all(doc: &mut Pdf, t: &Tables, order: &StructOrder, sel: &Vec<i64>,
+               want_mcid: bool, sequential: bool) -> Vec<Vec<u8>> {
+    let mut font_table: Vec<Font> = Vec::new();
+    let mut font_cache: Vec<FontCacheEntry> = Vec::new();
+    let mut srcs: Vec<Obj> = Vec::new();
+    let mut src_ids: Vec<i64> = Vec::new();
+    let mut form_font_ids: Vec<i64> = Vec::new();
+    let mut form_fonts: Vec<Vec<FontRef>> = Vec::new();
+    let mut preps: Vec<PagePrep> = Vec::new();
+    let mut nums: Vec<i64> = Vec::new();
+    let mut i = 0;
+    while i < sel.len() {
+        let num = doc.pages[(sel[i] - 1) as usize];
+        let page = resolve_obj(doc, num);
+        let res = resolve_if_ref(doc, dict_get(&page, "Resources"));
+        preps.push(collect_prep(doc, t, &page, &res, &mut font_table, &mut font_cache,
+                                &mut srcs, &mut src_ids, &mut form_font_ids, &mut form_fonts));
+        nums.push(num);
+        i = i + 1;
+    }
+    // Inflate all unique content/form streams, in parallel like interp.
+    let dctx = DecodeCtx { srcs: &srcs, doc: &*doc };
+    let mut decoded: Vec<Vec<u8>> = Vec::new();
+    if sequential {
+        let mut j = 0;
+        while j < srcs.len() { decoded.push(decode_stream(&dctx, j as i64)); j = j + 1; }
+    } else {
+        decoded = par_for(srcs.len() as i64, &dctx, decode_stream);
+    }
+    let mut contents: Vec<Vec<u8>> = Vec::new();
+    let mut font_lists: Vec<Vec<FontRef>> = Vec::new();
+    let mut xobj_lists: Vec<Vec<XObjPair>> = Vec::new();
+    let mut i = 0;
+    while i < preps.len() {
+        let prep = preps[i];
+        if prep.content_idxs.len() == 1 {
+            contents.push(decoded[prep.content_idxs[0] as usize]);
+        } else {
+            let mut out: Vec<u8> = Vec::new();
+            let mut j = 0;
+            while j < prep.content_idxs.len() {
+                out.extend_from_slice(&decoded[prep.content_idxs[j] as usize]);
+                out.push(10);
+                j = j + 1;
+            }
+            contents.push(out);
+        }
+        font_lists.push(prep.fonts);
+        let mut pairs: Vec<XObjPair> = Vec::new();
+        let mut j = 0;
+        while j < prep.xobjs.len() {
+            pairs.push(XObjPair { name: prep.xobjs[j].name, data: decoded[prep.xobjs[j].idx as usize], fonts: prep.xobjs[j].fonts });
+            j = j + 1;
+        }
+        xobj_lists.push(pairs);
+        i = i + 1;
+    }
+    let ctx = JobsCtx {
+        contents: &contents, fonts: &font_lists, xobjs: &xobj_lists,
+        font_table: &font_table,
+        tables: t, want_mcid: want_mcid,
+    };
+    let mut results: Vec<PageResult> = Vec::new();
+    if sequential {
+        let mut j = 0;
+        while j < contents.len() { results.push(interp_page(&ctx, j as i64)); j = j + 1; }
+    } else {
+        results = par_for(contents.len() as i64, &ctx, interp_page);
+    }
+    let mut texts: Vec<Vec<u8>> = Vec::new();
+    let mut j = 0;
+    while j < results.len() {
+        let mut tx = results[j].text;
+        if want_mcid && order.has_tree {
+            let structured = ordered_page_text(&results[j].mcids, order, nums[j]);
+            if (structured.len() as i64) * 10 >= (tx.len() as i64) * 6 {
+                tx = structured;
+            }
+        }
+        texts.push(tx);
+        j = j + 1;
+    }
+    return texts;
+}
+
+// Legacy linear scanner fallback for PDFs without a usable XRef.
+fn fallback_extract(data: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let stream_kw = mk("stream");
+    let end_kw = mk("endstream");
+    let flate_kw = mk("FlateDecode");
+    let mut skip_words: Vec<Vec<u8>> = Vec::new();
+    skip_words.push(mk("/Image"));
+    skip_words.push(mk("/DCTDecode"));
+    skip_words.push(mk("/JPXDecode"));
+    skip_words.push(mk("/CCITTFaxDecode"));
+    skip_words.push(mk("/JBIG2Decode"));
+    skip_words.push(mk("/FontFile"));
+    skip_words.push(mk("/ToUnicode"));
+    skip_words.push(mk("/CIDSet"));
+    skip_words.push(mk("/Metadata"));
+    skip_words.push(mk("/ObjStm"));
+    skip_words.push(mk("/EmbeddedFile"));
+    skip_words.push(mk("/Type/XObject"));
+    skip_words.push(mk("/Subtype/Image"));
+    let mut from: usize = 0;
+    loop {
+        let p = find_word(data, &stream_kw, from);
+        if p < 0 { break; }
+        let s = stream_data_start(data, p as usize);
+        if s < 0 { from = (p as usize) + 6; continue; }
+        let back0 = if (p as usize) > 600 { (p as usize) - 600 } else { 0 };
+        let ob = last_obj(data, back0, p as usize);
+        let back = if ob >= 0 { (ob as usize) + 3 } else { back0 };
+        let mut e2: usize = 0;
+        let mut e: usize = 0;
+        let mut found = false;
+        let ln = parse_length(data, back, p as usize);
+        if ln >= 0 {
+            let cand = (s as usize) + (ln as usize);
+            if cand <= data.len() {
+                let es = endstream_at(data, cand);
+                if es >= 0 { e2 = cand; e = es as usize; found = true; }
+            }
+        }
+        if !found {
+            let ee = find_word(data, &end_kw, s as usize);
+            if ee < 0 { break; }
+            e = ee as usize;
+            e2 = e;
+            if e2 > (s as usize) && data[e2 - 1] == 10 { e2 = e2 - 1; }
+            if e2 > (s as usize) && data[e2 - 1] == 13 { e2 = e2 - 1; }
+        }
+        if !dict_skip(data, back, p as usize, &skip_words) {
+            let is_flate = find_word_r(data, &flate_kw, back, p as usize) >= 0;
+            let raw = slice_bytes(data, s as usize, e2);
+            let dec = if is_flate { inflate_zlib(&raw, 0, raw.len()) } else { raw };
+            extract_content(&dec, &mut out);
+        }
+        from = e + 9;
+    }
+    return out;
+}
+
+fn write_out(o: &Options, data: &Vec<u8>) ~ Console + FileSystem + Foreign {
+    if o.out != "" {
+        write_file_bytes(o.out, data);
+    } else {
+        write_stdout_bytes(data);
+    }
+}
+
+fn format_pages(o: &Options, pages: &Vec<Vec<u8>>, selected: &Vec<i64>, titles: &Vec<i64>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if o.format == 1 {
+        out.extend_from_slice(&mk("{\"pages\":["));
+        let mut i = 0;
+        while i < pages.len() {
+            if i > 0 { out.push(44); }
+            out.extend_from_slice(&mk("{\"page\":"));
+            let s = format!("{}", selected[i]);
+            out.extend_from_slice(&mk(s));
+            out.extend_from_slice(&mk(",\"text\":\""));
+            out.extend_from_slice(&json_escape(&pages[i]));
+            out.push(34);
+            out.push(125);
+            i = i + 1;
+        }
+        out.extend_from_slice(&mk("]}"));
+        out.push(10);
+        return out;
+    }
+    let mut i = 0;
+    while i < pages.len() {
+        if o.format == 2 {
+            let lv = if i < titles.len() { titles[i] } else { 0 };
+            if lv > 0 && lv <= 6 {
+                let mut h = 0;
+                while h < lv { out.push(35); h = h + 1; }
+                out.push(32);
+            }
+            out.extend_from_slice(&pages[i]);
+            out.push(10);
+        } else {
+            out.extend_from_slice(&pages[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn run_extract(o: &Options) ~ Console + FileSystem + Environment + Process + Foreign {
+    let sz = file_size(o.pdf);
+    if sz < 0 {
+        println!("Error opening {}: file not found", o.pdf);
+        exit(1);
+    }
+    let data = read_file_at(o.pdf, 0, sz);
+    let mut doc = load_pdf(&data, o.mode);
+    build_pages(&mut doc);
+    let strict = o.mode == 1;
+    let mut pages: Vec<Vec<u8>> = Vec::new();
+    let mut selected: Vec<i64> = Vec::new();
+    let mut titles: Vec<i64> = Vec::new();
+    if doc.pages.len() == 0 {
+        if strict {
+            println!("Error: invalid PDF or missing XRef");
+            exit(1);
+        }
+        let fb = fallback_extract(&data);
+        pages.push(fb);
+        selected.push(1);
+        titles.push(0);
+    } else {
+        let t = make_tables();
+        let order = parse_struct_tree(&mut doc);
+        let sel = parse_page_range(o.pages, doc.pages.len() as i64);
+        let texts = extract_all(&mut doc, &t, &order, &sel, order.has_tree, o.sequential);
+        let mut i = 0;
+        while i < texts.len() {
+            pages.push(texts[i]);
+            selected.push(sel[i]);
+            titles.push(0);
+            i = i + 1;
+        }
+    }
+    let out = format_pages(o, &pages, &selected, &titles);
+    write_out(o, &out);
+}
+
+fn run_info(o: &Options) ~ Console + FileSystem + Environment + Process {
+    let sz = file_size(o.pdf);
+    if sz < 0 { println!("Error opening {}: file not found", o.pdf); exit(1); }
+    let data = read_file_at(o.pdf, 0, sz);
+    let mut doc = load_pdf(&data, o.mode);
+    build_pages(&mut doc);
+    let info = resolve_obj(&mut doc, dict_get(&doc.trailer, "Info").ival);
+    let root = resolve_obj(&mut doc, dict_get(&doc.trailer, "Root").ival);
+    let st = resolve_obj(&mut doc, dict_get(&root, "StructTreeRoot").ival);
+    let enc = dict_has(&doc.trailer, "Encrypt");
+    println!("PDF: {}", o.pdf);
+    println!("Size: {} bytes", sz);
+    println!("Pages: {}", doc.pages.len());
+    println!("Objects: {}", doc.xref.len());
+    println!("Encrypted: {}", enc);
+    println!("Tagged (structure tree): {}", st.kind == 7);
+    if info.kind == 7 {
+        let mut keys = ["Title", "Author", "Subject", "Creator", "Producer", "CreationDate", "ModDate"];
+        let mut i = 0;
+        while i < keys.len() {
+            let v = dict_get(&info, keys[i]);
+            if v.kind == 5 { println!("{}: {}", keys[i], String::from_utf8_lossy(v.sval)); }
+            i = i + 1;
+        }
+    }
+}
+
+fn run_search(o: &Options) ~ Console + FileSystem + Environment + Process + Foreign {
+    let sz = file_size(o.pdf);
+    if sz < 0 { println!("Error opening {}: file not found", o.pdf); exit(1); }
+    let data = read_file_at(o.pdf, 0, sz);
+    let mut doc = load_pdf(&data, o.mode);
+    build_pages(&mut doc);
+    let needle = mk(o.pattern);
+    if doc.pages.len() == 0 {
+        let fb = fallback_extract(&data);
+        if find_ci(&fb, &needle) { println!("{}", String::from_utf8_lossy(fb)); }
+        return;
+    }
+    let t = make_tables();
+    let order = parse_struct_tree(&mut doc);
+    let sel = parse_page_range(o.pages, doc.pages.len() as i64);
+    let texts = extract_all(&mut doc, &t, &order, &sel, order.has_tree, o.sequential);
+    let mut i = 0;
+    while i < texts.len() {
+        if find_ci(&texts[i], &needle) {
+            println!("--- page {} ---", sel[i]);
+            writeln_raw(&texts[i]);
+        }
+        i = i + 1;
+    }
+}
+
+fn run_bench(o: &Options) ~ Console + FileSystem + Environment + Process + Clock {
+    let sz = file_size(o.pdf);
+    if sz < 0 { println!("Error opening {}: file not found", o.pdf); exit(1); }
+    let data = read_file_at(o.pdf, 0, sz);
+    let mut doc = load_pdf(&data, o.mode);
+    build_pages(&mut doc);
+    let t = make_tables();
+    let order = parse_struct_tree(&mut doc);
+    let mut times: Vec<f64> = Vec::new();
+    let mut total: usize = 0;
+    let sel = parse_page_range(o.pages, doc.pages.len() as i64);
+    let mut r = 0;
+    while r < o.runs + 2 {
+        let st = clock_ns();
+        let texts = extract_all(&mut doc, &t, &order, &sel, order.has_tree, o.sequential);
+        let mut run_total: usize = 0;
+        let mut j = 0;
+        while j < texts.len() { run_total = run_total + texts[j].len(); j = j + 1; }
+        total = run_total;
+        let el = ((clock_ns() - st) as f64) / 1000000.0;
+        if r >= 2 { times.push(el); }
+        r = r + 1;
+    }
+    times.sort();
+    let mid = (times.len() - 1) / 2;
+    println!("PDF: {}", o.pdf);
+    println!("Pages: {} | Output: {} bytes", doc.pages.len(), total);
+    println!("Runs (ms):");
+    let mut i = 0;
+    while i < times.len() {
+        println!("  {:.2}", times[i]);
+        i = i + 1;
+    }
+    println!("Median: {:.2} ms", times[mid]);
+}
+
+fn main() ~ Console + FileSystem + Environment + Process + Clock + Foreign {
+    let o = parse_options(args_count());
+    if o.command == "help" { print_usage(); return; }
+    if o.command == "info" { run_info(&o); }
+    else if o.command == "search" { run_search(&o); }
+    else if o.command == "bench" { run_bench(&o); }
+    else { run_extract(&o); }
+}
