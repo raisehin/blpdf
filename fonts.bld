@@ -406,13 +406,17 @@ fn parse_cmap(data: &Vec<u8>, font: &mut Font, direct: bool) {
         if p2 >= 0 && (p < 0 || p2 < p) { p = p2; kind = 1; }
         if p3 >= 0 && (p < 0 || p3 < p) { p = p3; kind = 2; }
         if p < 0 { break; }
-        let taglen = if kind == 0 { 12 } else if kind == 1 { 13 } else { 19 };
+        let taglen = if kind == 0 { 11 } else if kind == 1 { 12 } else { 19 };
         let mut j = (p as usize) + taglen;
         let endp = find_word(data, &mk(if kind == 0 { "endbfchar" } else if kind == 1 { "endbfrange" } else { "endcodespacerange" }), j);
         let lim = if endp >= 0 { endp as usize } else { data.len() };
         if kind == 2 {
             let tok = next_hex_token(data, j, lim);
-            if tok.ok && tok.obj.sval.len() == 2 { font.bpc = tok.obj.sval.len() as i32; }
+            // ToUnicode CMaps use <0000> <FFFF> as a generic codespacerange
+            // regardless of the font's real byte width. Only CID/Type0 fonts
+            // may infer bpc from codespacerange; 1-byte Type1/TrueType fonts
+            // must keep bpc=1 so decode_font_bytes uses map1/multi1.
+            if font.is_cid && tok.ok && tok.obj.sval.len() == 2 { font.bpc = tok.obj.sval.len() as i32; }
             j = lim;
         } else if kind == 0 {
             while j < lim {
@@ -424,7 +428,9 @@ fn parse_cmap(data: &Vec<u8>, font: &mut Font, direct: bool) {
                 let mut dst_str: Vec<u8> = Vec::new();
                 if direct { dst_str = utf16be_to_utf8(&b.obj.sval); }
                 if src <= 255 { set_map1(font, src, src, hex_to_i64(&b.obj.sval), dst_str); }
-                font.cmap.push(cmap_item(src, src, hex_to_i64(&b.obj.sval), Vec::new(), false));
+                let mut ds = Vec::new();
+                if direct { ds = utf16be_to_utf8(&b.obj.sval); }
+                font.cmap.push(cmap_item(src, src, hex_to_i64(&b.obj.sval), ds, false));
                 if a.obj.sval.len() == 2 { font.is_cid = true; }
                 j = b.next;
             }
@@ -449,7 +455,9 @@ fn parse_cmap(data: &Vec<u8>, font: &mut Font, direct: bool) {
                         let mut dst_str: Vec<u8> = Vec::new();
                         if direct { dst_str = utf16be_to_utf8(&d.obj.sval); }
                         if cur <= 255 { set_map1(font, cur, cur, hex_to_i64(&d.obj.sval), dst_str); }
-                        font.cmap.push(cmap_item(cur, cur, hex_to_i64(&d.obj.sval), Vec::new(), false));
+                        let mut ds = Vec::new();
+                        if direct { ds = utf16be_to_utf8(&d.obj.sval); }
+                        font.cmap.push(cmap_item(cur, cur, hex_to_i64(&d.obj.sval), ds, false));
                         cur = cur + 1;
                         k = d.next;
                     }
@@ -458,7 +466,9 @@ fn parse_cmap(data: &Vec<u8>, font: &mut Font, direct: bool) {
                     let mut dst_str: Vec<u8> = Vec::new();
                     if direct { dst_str = utf16be_to_utf8(&c.obj.sval); }
                     if s <= 255 { set_map1(font, s, e, hex_to_i64(&c.obj.sval), dst_str); }
-                    font.cmap.push(cmap_item(s, e, hex_to_i64(&c.obj.sval), Vec::new(), true));
+                    let mut ds = Vec::new();
+                    if direct { ds = utf16be_to_utf8(&c.obj.sval); }
+                    font.cmap.push(cmap_item(s, e, hex_to_i64(&c.obj.sval), ds, true));
                     j = c.next;
                 }
                 if a.obj.sval.len() == 2 { font.is_cid = true; }
@@ -577,8 +587,12 @@ fn decode_font_bytes(t: &Tables, font: &Font, bytes: &Vec<u8>, out: &mut Vec<u8>
         if font.is_cid && step == 2 && code == 0 { continue; }
         if step == 1 && code >= 0 && code <= 255 {
             let idx = code as usize;
-            let ms = font.multi1[idx];
-            if ms.len() > 0 { out.extend_from_slice(&ms); continue; }
+            let mlen = font.multi1[idx].len();
+            if mlen > 0 {
+                let mut k = 0;
+                while k < mlen { out.push(font.multi1[idx][k]); k = k + 1; }
+                continue;
+            }
             let u = font.map1[idx];
             if u >= 0 {
                 if font.direct { append_utf8(out, u); }
@@ -833,10 +847,12 @@ fn parse_font_encoding(doc: &mut Pdf, t: &Tables, font_obj: &Obj) -> Font {
         parse_cmap(&stream_bytes(doc, &tu), &mut f, true);
     }
     let enc = resolve_if_ref(doc, dict_get(font_obj, "Encoding"));
-    if enc.kind == 4 {
-        apply_named_encoding(&mut f, &enc.sval);
-    } else if enc.kind == 7 {
-        apply_differences(&mut f, t, &enc);
+    if !f.direct {
+        if enc.kind == 4 {
+            apply_named_encoding(&mut f, &enc.sval);
+        } else if enc.kind == 7 {
+            apply_differences(&mut f, t, &enc);
+        }
     }
     let fd = resolve_if_ref(doc, dict_get(font_obj, "FontDescriptor"));
     if fd.kind == 7 && !f.direct { load_cff_glyphs(doc, t, &fd, &mut f); }
