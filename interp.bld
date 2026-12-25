@@ -12,6 +12,14 @@ struct XObjPair {
     fonts: Vec<FontRef>,
 }
 
+// Graphics state: current transform, clip rect, and saved-state stack.
+struct GState {
+    ctm: [f64; 6],
+    clip: [f64; 4],
+    path_box: [f64; 4],
+    has_path: bool,
+}
+
 struct JobsCtx<'a> {
     contents: &'a Vec<Vec<u8>>,
     fonts: &'a Vec<Vec<FontRef>>,
@@ -19,6 +27,7 @@ struct JobsCtx<'a> {
     font_table: &'a Vec<Font>,
     tables: &'a Tables,
     want_mcid: bool,
+    page_box: &'a Vec<[f64; 4]>,
 }
 
 struct PageJob<'a> {
@@ -28,15 +37,27 @@ struct PageJob<'a> {
     font_table: &'a Vec<Font>,
     tables: &'a Tables,
     want_mcid: bool,
+    page_box: [f64; 4],
 }
 
 struct Interp<'a> {
     job: &'a PageJob<'a>,
     text: Vec<u8>,
+    untagged: Vec<u8>,
     mcid_text: Vec<Vec<u8>>,
     mcid_stack: Vec<i64>,
     cur_font: i64,
     font_size: f64,
+    gs: GState,
+    gs_stack: Vec<GState>,
+    tm: [f64; 6],
+    visible: bool,
+    in_form: bool,
+    leading: f64,
+    font_override: Vec<FontRef>,
+    override_active: bool,
+    actual_stack: Vec<i64>,
+    actual_suppress: i64,
 }
 
 fn new_interp(job: &PageJob) -> Interp {
@@ -45,9 +66,19 @@ fn new_interp(job: &PageJob) -> Interp {
     if job.want_mcid {
         while i < 4096 { mt.push(Vec::new()); i = i + 1; }
     }
+    let gs = GState {
+        ctm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        clip: job.page_box,
+        path_box: [0.0, 0.0, 0.0, 0.0],
+        has_path: false,
+    };
     return Interp {
-        job: job, text: Vec::new(), mcid_text: mt, mcid_stack: Vec::new(),
-        cur_font: -1, font_size: 12.0,
+        job: job, text: Vec::new(), untagged: Vec::new(), mcid_text: mt,
+        mcid_stack: Vec::new(), cur_font: -1, font_size: 12.0,
+        gs: gs, gs_stack: Vec::new(),
+        tm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], visible: true, in_form: false, leading: 0.0,
+        font_override: Vec::new(), override_active: false,
+        actual_stack: Vec::new(), actual_suppress: 0,
     };
 }
 
@@ -60,23 +91,85 @@ fn current_mcid(it: &Interp) -> i64 {
     return -1;
 }
 
+fn ensure_mcid(it: &mut Interp, m: i64) {
+    while (it.mcid_text.len() as i64) <= m && m < 100000 {
+        it.mcid_text.push(Vec::new());
+    }
+}
+
 fn emit_text(it: &mut Interp, data: &Vec<u8>) {
-    if data.len() == 0 { return; }
+    if data.len() == 0 || !it.visible || it.actual_suppress > 0 { return; }
     it.text.extend_from_slice(data);
     if it.job.want_mcid {
         let m = current_mcid(it);
-        if m >= 0 && m < (it.mcid_text.len() as i64) {
+        if m >= 0 && m < 100000 {
+            ensure_mcid(it, m);
             it.mcid_text[m as usize].extend_from_slice(data);
+        } else {
+            it.untagged.extend_from_slice(data);
         }
     }
 }
 
 fn emit_byte(it: &mut Interp, b: u8) {
+    if !it.visible || it.actual_suppress > 0 { return; }
     it.text.push(b);
     if it.job.want_mcid {
         let m = current_mcid(it);
-        if m >= 0 && m < (it.mcid_text.len() as i64) { it.mcid_text[m as usize].push(b); }
+        if m >= 0 && m < 100000 { ensure_mcid(it, m); it.mcid_text[m as usize].push(b); }
+        else { it.untagged.push(b); }
     }
+}
+
+fn move_text_line(it: &mut Interp) {
+    it.tm[4] = it.tm[2] * (-it.leading) + it.tm[4];
+    it.tm[5] = it.tm[3] * (-it.leading) + it.tm[5];
+    update_visible(it);
+}
+
+fn mat_mul(a: &[f64; 6], b: &[f64; 6]) -> [f64; 6] {
+    return [
+        a[0] * b[0] + a[1] * b[2],
+        a[0] * b[1] + a[1] * b[3],
+        a[2] * b[0] + a[3] * b[2],
+        a[2] * b[1] + a[3] * b[3],
+        a[4] * b[0] + a[5] * b[2] + b[4],
+        a[4] * b[1] + a[5] * b[3] + b[5],
+    ];
+}
+
+fn transform_point(m: &[f64; 6], x: f64, y: f64) -> [f64; 2] {
+    return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+}
+
+fn rect_intersect(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    let x0 = if a[0] > b[0] { a[0] } else { b[0] };
+    let y0 = if a[1] > b[1] { a[1] } else { b[1] };
+    let x1 = if a[2] < b[2] { a[2] } else { b[2] };
+    let y1 = if a[3] < b[3] { a[3] } else { b[3] };
+    return [x0, y0, x1, y1];
+}
+
+fn path_add(it: &mut Interp, x: f64, y: f64) {
+    let p = transform_point(&it.gs.ctm, x, y);
+    if !it.gs.has_path {
+        it.gs.path_box = [p[0], p[1], p[0], p[1]];
+        it.gs.has_path = true;
+        return;
+    }
+    if p[0] < it.gs.path_box[0] { it.gs.path_box[0] = p[0]; }
+    if p[1] < it.gs.path_box[1] { it.gs.path_box[1] = p[1]; }
+    if p[0] > it.gs.path_box[2] { it.gs.path_box[2] = p[0]; }
+    if p[1] > it.gs.path_box[3] { it.gs.path_box[3] = p[1]; }
+}
+
+fn update_visible(it: &mut Interp) {
+    if it.in_form { it.visible = true; return; }
+    let m = mat_mul(&it.tm, &it.gs.ctm);
+    let p = transform_point(&m, 0.0, 0.0);
+    let c = it.gs.clip;
+    it.visible = p[0] >= c[0] - 2.0 && p[0] <= c[2] + 2.0
+        && p[1] >= c[1] - 2.0 && p[1] <= c[3] + 2.0;
 }
 
 fn name_eq(a: &Vec<u8>, b: &Vec<u8>) -> bool {
@@ -86,11 +179,40 @@ fn name_eq(a: &Vec<u8>, b: &Vec<u8>) -> bool {
     return true;
 }
 
+fn clone_fontrefs(v: &Vec<FontRef>) -> Vec<FontRef> {
+    let mut out: Vec<FontRef> = Vec::new();
+    let mut i = 0;
+    while i < v.len() {
+        let fr = v[i];
+        let mut nm: Vec<u8> = Vec::new();
+        nm.extend_from_slice(&fr.name);
+        out.push(FontRef { name: nm, idx: fr.idx });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn decode_actual_text(bytes: &Vec<u8>) -> Vec<u8> {
+    if bytes.len() >= 2 && bytes[0] == 254 && bytes[1] == 255 {
+        let body = slice_bytes(bytes, 2, bytes.len());
+        return utf16be_to_utf8(&body);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        append_utf8(&mut out, win_ansi(bytes[i] as i32));
+        i = i + 1;
+    }
+    return out;
+}
+
 fn select_font(it: &mut Interp, name: &Vec<u8>) {
     let mut i = 0;
-    while i < it.job.fonts.len() {
-        if name_eq(&it.job.fonts[i].name, name) {
-            it.cur_font = it.job.fonts[i].idx;
+    let nlist = if it.override_active { it.font_override.len() } else { it.job.fonts.len() };
+    while i < nlist {
+        let fr = if it.override_active { it.font_override[i] } else { it.job.fonts[i] };
+        if name_eq(&fr.name, name) {
+            it.cur_font = fr.idx;
             return;
         }
         i = i + 1;
@@ -107,7 +229,7 @@ fn decode_into(it: &Interp, raw: &Vec<u8>, out: &mut Vec<u8>) {
 fn token_number(data: &Vec<u8>, start: usize, end: usize, out_i: &mut i64, out_f: &mut f64) {
     let mut iv: i64 = 0;
     let mut fv: f64 = 0.0;
-    let mut div: f64 = 1.0;
+    let mut div: f64 = 10.0;
     let mut neg = false;
     let mut dot = false;
     let mut k = start;
@@ -197,6 +319,7 @@ fn read_pdf_name(data: &Vec<u8>, start: usize, out: &mut Vec<u8>) -> usize {
 
 fn interp_data(it: &mut Interp, data: &Vec<u8>, depth: i32) {
     if depth > 10 { return; }
+
     let mut str_val: Vec<u8> = Vec::new();
     let mut name_val: Vec<u8> = Vec::new();
     let mut num0: i64 = 0;
@@ -208,6 +331,9 @@ fn interp_data(it: &mut Interp, data: &Vec<u8>, depth: i32) {
     let mut arr_str: Vec<Vec<u8>> = Vec::new();
     let mut arr_num: Vec<i64> = Vec::new();
     let mut dec_buf: Vec<u8> = Vec::new();
+    let mut actual_val: Vec<u8> = Vec::new();
+    let mut has_actual = false;
+    let mut nums: Vec<f64> = Vec::new();
     let mut i = 0;
     while i < data.len() {
         let c = data[i];
@@ -221,6 +347,8 @@ fn interp_data(it: &mut Interp, data: &Vec<u8>, depth: i32) {
         if c == 60 {
             if i + 1 < data.len() && data[i + 1] == 60 {
                 i = i + 2;
+                actual_val.clear();
+                has_actual = false;
                 let mut d = 1;
                 while i < data.len() && d > 0 {
                     if i + 1 < data.len() && data[i] == 60 && data[i + 1] == 60 { d = d + 1; i = i + 2; }
@@ -233,6 +361,15 @@ fn interp_data(it: &mut Interp, data: &Vec<u8>, depth: i32) {
                             let mut q = p;
                             while q < data.len() && data[q] >= 48 && data[q] <= 57 { q = q + 1; }
                             if q > p { token_number(data, p, q, &mut bdc_mcid, &mut fval1); }
+                        } else if eq_name(&name_val, "ActualText") {
+                            let p = skip_ws(data, i, data.len());
+                            if p < data.len() && data[p] == 60 && !(p + 1 < data.len() && data[p + 1] == 60) {
+                                i = read_pdf_hex(data, p, &mut actual_val);
+                                has_actual = true;
+                            } else if p < data.len() && data[p] == 40 {
+                                i = read_pdf_string(data, p, &mut actual_val);
+                                has_actual = true;
+                            }
                         }
                     } else { i = i + 1; }
                 }
@@ -295,6 +432,7 @@ fn interp_data(it: &mut Interp, data: &Vec<u8>, depth: i32) {
         if len == 0 { i = i + 1; continue; }
         if (data[start] >= 48 && data[start] <= 57) || data[start] == 45 || data[start] == 43 || data[start] == 46 {
             token_number(data, start, i, &mut num0, &mut fval1);
+            nums.push(fval1);
             continue;
         }
         if len == 2 && data[start] == 84 && data[start + 1] == 106 { // Tj
@@ -312,37 +450,149 @@ fn interp_data(it: &mut Interp, data: &Vec<u8>, depth: i32) {
             }
         } else if len == 1 && data[start] == 39 { // '
             emit_byte(it, 10);
+            move_text_line(it);
             if has_str { decode_into(it, &str_val, &mut dec_buf); emit_text(it, &dec_buf); }
         } else if len == 1 && data[start] == 34 { // "
             emit_byte(it, 10);
+            move_text_line(it);
             if has_str { decode_into(it, &str_val, &mut dec_buf); emit_text(it, &dec_buf); }
+        } else if len == 2 && data[start] == 66 && data[start + 1] == 84 { // BT
+            it.tm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+            update_visible(it);
+        } else if len == 2 && data[start] == 84 && data[start + 1] == 76 && nums.len() >= 1 { // TL
+            it.leading = nums[nums.len() - 1];
         } else if (len == 2 && data[start] == 84 && (data[start + 1] == 100 || data[start + 1] == 68
                 || data[start + 1] == 42 || data[start + 1] == 109))
             || (len == 2 && data[start] == 69 && data[start + 1] == 84) {
+            // Text-positioning operators: Td, TD, T*, Tm, ET.
+            if len == 2 && data[start + 1] == 109 && nums.len() >= 6 {
+                let n = nums.len();
+                it.tm = [nums[n - 6], nums[n - 5], nums[n - 4], nums[n - 3], nums[n - 2], nums[n - 1]];
+                update_visible(it);
+            } else if len == 2 && (data[start + 1] == 100 || data[start + 1] == 68) && nums.len() >= 2 {
+                let n = nums.len();
+                it.tm[4] = it.tm[0] * nums[n - 2] + it.tm[2] * nums[n - 1] + it.tm[4];
+                it.tm[5] = it.tm[1] * nums[n - 2] + it.tm[3] * nums[n - 1] + it.tm[5];
+                update_visible(it);
+                if data[start + 1] == 68 { it.leading = -nums[n - 1]; }
+            } else if len == 2 && data[start + 1] == 42 { // T*
+                move_text_line(it);
+            }
             emit_byte(it, 10);
+        } else if len == 1 && data[start] == 113 { // q
+            it.gs_stack.push(GState { ctm: it.gs.ctm, clip: it.gs.clip, path_box: it.gs.path_box, has_path: it.gs.has_path });
+        } else if len == 1 && data[start] == 81 { // Q
+            if it.gs_stack.len() > 0 {
+                it.gs = it.gs_stack.pop();
+                update_visible(it);
+            }
+        } else if len == 2 && data[start] == 99 && data[start + 1] == 109 && nums.len() >= 6 { // cm
+            let n = nums.len();
+            let m = [nums[n - 6], nums[n - 5], nums[n - 4], nums[n - 3], nums[n - 2], nums[n - 1]];
+            it.gs.ctm = mat_mul(&m, &it.gs.ctm);
+            update_visible(it);
+        } else if len == 1 && data[start] == 109 && nums.len() >= 2 { // m
+            let n = nums.len();
+            path_add(it, nums[n - 2], nums[n - 1]);
+        } else if len == 1 && data[start] == 108 && nums.len() >= 2 { // l
+            let n = nums.len();
+            path_add(it, nums[n - 2], nums[n - 1]);
+        } else if len == 1 && data[start] == 99 && nums.len() >= 6 { // c
+            let n = nums.len();
+            path_add(it, nums[n - 6], nums[n - 5]);
+            path_add(it, nums[n - 4], nums[n - 3]);
+            path_add(it, nums[n - 2], nums[n - 1]);
+        } else if len == 1 && data[start] == 118 && nums.len() >= 4 { // v
+            let n = nums.len();
+            path_add(it, nums[n - 4], nums[n - 3]);
+            path_add(it, nums[n - 2], nums[n - 1]);
+        } else if len == 1 && data[start] == 121 && nums.len() >= 4 { // y
+            let n = nums.len();
+            path_add(it, nums[n - 4], nums[n - 3]);
+            path_add(it, nums[n - 2], nums[n - 1]);
+        } else if len == 2 && data[start] == 114 && data[start + 1] == 101 && nums.len() >= 4 { // re
+            let n = nums.len();
+            let x = nums[n - 4];
+            let y = nums[n - 3];
+            let w = nums[n - 2];
+            let h = nums[n - 1];
+            path_add(it, x, y);
+            path_add(it, x + w, y);
+            path_add(it, x, y + h);
+            path_add(it, x + w, y + h);
+        } else if ((len == 1 && data[start] == 87) || (len == 2 && data[start] == 87 && data[start + 1] == 42)) && it.gs.has_path { // W, W*
+            it.gs.clip = rect_intersect(it.gs.clip, it.gs.path_box);
+            update_visible(it);
+        } else if (len == 1 && (data[start] == 102 || data[start] == 70 || data[start] == 83 || data[start] == 115 || data[start] == 66 || data[start] == 98 || data[start] == 110))
+            || (len == 2 && (data[start] == 102 || data[start] == 66 || data[start] == 98) && data[start + 1] == 42) { // f F S s B b n / f* B* b*
+            it.gs.has_path = false;
         } else if len == 2 && data[start] == 84 && data[start + 1] == 102 { // Tf
             if has_name { select_font(it, &name_val); }
             it.font_size = fval1;
         } else if len == 3 && data[start] == 66 && data[start + 1] == 68 && data[start + 2] == 67 { // BDC
             if bdc_mcid >= 0 { it.mcid_stack.push(bdc_mcid); }
             else { it.mcid_stack.push(-1); }
+            let mut started: i64 = 0;
+            if has_actual {
+                let decoded = decode_actual_text(&actual_val);
+                if decoded.len() > 0 {
+                    let saved_sup = it.actual_suppress;
+                    it.actual_suppress = 0;
+                    emit_text(it, &decoded);
+                    it.actual_suppress = saved_sup;
+                }
+                started = 1;
+            }
+            it.actual_stack.push(started);
+            if started == 1 { it.actual_suppress = it.actual_suppress + 1; }
             bdc_mcid = -1;
+            has_actual = false;
+            actual_val.clear();
         } else if len == 3 && data[start] == 66 && data[start + 1] == 77 && data[start + 2] == 67 { // BMC
             it.mcid_stack.push(-1);
+            it.actual_stack.push(0);
+            has_actual = false;
+            actual_val.clear();
         } else if len == 3 && data[start] == 69 && data[start + 1] == 77 && data[start + 2] == 67 { // EMC
             if it.mcid_stack.len() > 0 { it.mcid_stack.pop(); }
+            if it.actual_stack.len() > 0 {
+                let s0 = it.actual_stack.pop();
+                if s0 == 1 && it.actual_suppress > 0 { it.actual_suppress = it.actual_suppress - 1; }
+            }
         } else if len == 2 && data[start] == 68 && data[start + 1] == 111 { // Do
             if has_name {
                 let mut j = 0;
                 while j < it.job.xobjs.len() {
                     if name_eq(&it.job.xobjs[j].name, &name_val) {
+                        let prev_visible = it.visible;
+                        let prev_tm = it.tm;
+                        let prev_in_form = it.in_form;
+                        let prev_gs = GState { ctm: it.gs.ctm, clip: it.gs.clip, path_box: it.gs.path_box, has_path: it.gs.has_path };
+                        let prev_font = it.cur_font;
+                        let prev_stack_len = it.gs_stack.len();
+                        let prev_override_saved = clone_fontrefs(&it.font_override);
+                        let prev_override_active = it.override_active;
+                        it.font_override = clone_fontrefs(&it.job.xobjs[j].fonts);
+                        it.override_active = true;
+                        it.cur_font = -1;
+                        it.in_form = true;
+                        it.visible = true;
                         interp_data(it, &it.job.xobjs[j].data, depth + 1);
+                        while it.gs_stack.len() > prev_stack_len { it.gs_stack.pop(); }
+                        it.font_override = prev_override_saved;
+                        it.override_active = prev_override_active;
+                        it.in_form = prev_in_form;
+                        it.visible = prev_visible;
+                        it.tm = prev_tm;
+                        it.gs = prev_gs;
+                        it.cur_font = prev_font;
                         break;
                     }
                     j = j + 1;
                 }
             }
         }
+        nums.clear();
         has_str = false;
         has_name = false;
     }
@@ -351,6 +601,7 @@ fn interp_data(it: &mut Interp, data: &Vec<u8>, depth: i32) {
 struct PageResult {
     text: Vec<u8>,
     mcids: Vec<Vec<u8>>,
+    untagged: Vec<u8>,
 }
 
 fn interp_page(ctx: &JobsCtx, idx: i64) -> PageResult {
@@ -359,8 +610,9 @@ fn interp_page(ctx: &JobsCtx, idx: i64) -> PageResult {
         content: &ctx.contents[i], fonts: &ctx.fonts[i], xobjs: &ctx.xobjs[i],
         font_table: ctx.font_table,
         tables: ctx.tables, want_mcid: ctx.want_mcid,
+        page_box: ctx.page_box[i],
     };
     let mut it = new_interp(&job);
     interp_data(&mut it, job.content, 0);
-    return PageResult { text: it.text, mcids: it.mcid_text };
+    return PageResult { text: it.text, mcids: it.mcid_text, untagged: it.untagged };
 }

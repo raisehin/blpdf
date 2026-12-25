@@ -29,147 +29,20 @@ fn win_ansi(c: i32) -> i64 {
 }
 
 fn mac_roman(c: i32) -> i64 {
+    // Standard MacRoman encoding for bytes 0x80-0xFF.
+    let tbl = [
+        0x00C4, 0x00C5, 0x00C7, 0x00C9, 0x00D1, 0x00D6, 0x00DC, 0x00E1, 0x00E0, 0x00E2, 0x00E4, 0x00E3, 0x00E5, 0x00E7, 0x00E9, 0x00E8,
+        0x00EA, 0x00EB, 0x00ED, 0x00EC, 0x00EE, 0x00EF, 0x00F1, 0x00F3, 0x00F2, 0x00F4, 0x00F6, 0x00F5, 0x00FA, 0x00F9, 0x00FB, 0x00FC,
+        0x2020, 0x00B0, 0x00A2, 0x00A3, 0x00A7, 0x2022, 0x00B6, 0x00DF, 0x00AE, 0x00A9, 0x2122, 0x00B4, 0x00A8, 0x2260, 0x00C6, 0x00D8,
+        0x221E, 0x00B1, 0x2264, 0x2265, 0x00A5, 0x00B5, 0x2202, 0x2211, 0x220F, 0x03C0, 0x222B, 0x00AA, 0x00BA, 0x03A9, 0x00E6, 0x00F8,
+        0x00BF, 0x00A1, 0x00AC, 0x221A, 0x0192, 0x2248, 0x2206, 0x00AB, 0x00BB, 0x2026, 0x00A0, 0x00C0, 0x00C3, 0x00D5, 0x0152, 0x0153,
+        0x2013, 0x2014, 0x201C, 0x201D, 0x2018, 0x2019, 0x00F7, 0x25CA, 0x00FF, 0x0178, 0x2044, 0x20AC, 0x2039, 0x203A, 0xFB01, 0xFB02,
+        0x2021, 0x00B7, 0x201A, 0x201E, 0x2030, 0x00C2, 0x00CA, 0x00C1, 0x00CB, 0x00C8, 0x00CD, 0x00CE, 0x00CF, 0x00CC, 0x00D3, 0x00D4,
+        0xF8FF, 0x00D2, 0x00DA, 0x00DB, 0x00D9, 0x0131, 0x02C6, 0x02DC, 0x00AF, 0x02D8, 0x02D9, 0x02DA, 0x00B8, 0x02DD, 0x02DB, 0x02C7
+    ];
     if c < 128 { return c as i64; }
-    if c == 178 { return 0x00A9; }
-    if c == 179 { return 0x00AE; }
-    if c == 180 { return 0x2122; }
-    if c == 189 { return 0x00A3; }
-    if c == 190 { return 0x00A5; }
-    if c == 199 { return 0x2020; }
-    if c == 200 { return 0x2021; }
-    if c == 202 { return 0x2026; }
-    if c == 203 { return 0x2022; }
-    if c == 204 { return 0x2013; }
-    if c == 205 { return 0x2014; }
-    if c == 206 { return 0x201C; }
-    if c == 207 { return 0x201D; }
-    if c == 208 { return 0x2018; }
-    if c == 209 { return 0x2019; }
-    if c == 210 { return 0x00A1; }
-    if c == 213 { return 0x00BF; }
-    if c == 214 { return 0x00AB; }
-    if c == 215 { return 0x00BB; }
-    if c == 216 { return 0x00A7; }
-    if c == 217 { return 0x2022; }
-    if c == 219 { return 0x00B0; }
-    if c == 220 { return 0x00A8; }
-    if c == 221 { return 0x2260; }
-    if c == 222 { return 0x00C6; }
-    if c == 223 { return 0x00D8; }
-    if c == 224 { return 0x221E; }
-    if c == 225 { return 0x00B1; }
-    if c == 226 { return 0x2264; }
-    if c == 227 { return 0x2265; }
-    if c == 228 { return 0x00A5; }
-    if c == 229 { return 0x00B5; }
-    if c == 230 { return 0x02C6; }
-    if c == 231 { return 0x02DC; }
-    if c == 232 { return 0x00AF; }
-    if c == 233 { return 0x02D8; }
-    if c == 234 { return 0x02D9; }
-    if c == 235 { return 0x02DA; }
-    if c == 236 { return 0x00B8; }
-    if c == 237 { return 0x02DD; }
-    if c == 238 { return 0x02DB; }
-    if c == 239 { return 0x02C7; }
-    if c == 241 { return 0x00AA; }
-    if c == 242 { return 0x00BA; }
-    if c == 243 { return 0x00A6; }
-    if c == 245 { return 0x00AC; }
-    if c == 246 { return 0x221A; }
-    if c == 248 { return 0x0192; }
-    if c == 249 { return 0x2248; }
-    if c == 250 { return 0x2206; }
-    if c == 251 { return 0x00AB; }
-    if c == 252 { return 0x00BB; }
-    if c == 253 { return 0x2026; }
-    if c == 254 { return 0x00A0; }
-    if c == 128 { return 0x00C4; }
-    if c == 129 { return 0x00C5; }
-    if c == 130 { return 0x00C7; }
-    if c == 131 { return 0x00C9; }
-    if c == 132 { return 0x00D1; }
-    if c == 133 { return 0x00D6; }
-    if c == 134 { return 0x00DC; }
-    if c == 135 { return 0x00E1; }
-    if c == 136 { return 0x00E0; }
-    if c == 137 { return 0x00E2; }
-    if c == 138 { return 0x00E4; }
-    if c == 139 { return 0x00E3; }
-    if c == 140 { return 0x00E5; }
-    if c == 141 { return 0x00E7; }
-    if c == 142 { return 0x00E9; }
-    if c == 143 { return 0x00E8; }
-    if c == 144 { return 0x00EA; }
-    if c == 145 { return 0x00EB; }
-    if c == 146 { return 0x00ED; }
-    if c == 147 { return 0x00EC; }
-    if c == 148 { return 0x00EE; }
-    if c == 149 { return 0x00EF; }
-    if c == 150 { return 0x00F1; }
-    if c == 151 { return 0x00F3; }
-    if c == 152 { return 0x00F2; }
-    if c == 153 { return 0x00F4; }
-    if c == 154 { return 0x00F6; }
-    if c == 155 { return 0x00F5; }
-    if c == 156 { return 0x00FA; }
-    if c == 157 { return 0x00F9; }
-    if c == 158 { return 0x00FB; }
-    if c == 159 { return 0x00FC; }
-    if c == 161 { return 0x00A0; }
-    if c == 165 { return 0x00C6; }
-    if c == 166 { return 0x00D8; }
-    if c == 167 { return 0x00E6; }
-    if c == 168 { return 0x00F8; }
-    if c == 169 { return 0x00BF; }
-    if c == 170 { return 0x00A1; }
-    if c == 171 { return 0x00AA; }
-    if c == 172 { return 0x00BA; }
-    if c == 173 { return 0x00A6; }
-    if c == 174 { return 0x00AC; }
-    if c == 175 { return 0x00A7; }
-    if c == 176 { return 0x00AB; }
-    if c == 177 { return 0x00BB; }
-    if c == 181 { return 0x00B5; }
-    if c == 182 { return 0x02C6; }
-    if c == 183 { return 0x02DC; }
-    if c == 184 { return 0x00AF; }
-    if c == 185 { return 0x02D8; }
-    if c == 186 { return 0x02D9; }
-    if c == 187 { return 0x02DA; }
-    if c == 188 { return 0x00B8; }
-    if c == 190 { return 0x02DD; }
-    if c == 191 { return 0x02DB; }
-    if c == 192 { return 0x02C7; }
-    if c == 193 { return 0x00B0; }
-    if c == 194 { return 0x221E; }
-    if c == 195 { return 0x00B1; }
-    if c == 196 { return 0x2264; }
-    if c == 197 { return 0x2265; }
-    if c == 198 { return 0x00A5; }
-    if c == 199 { return 0x00B4; }
-    if c == 200 { return 0x00A8; }
-    if c == 201 { return 0x2260; }
-    if c == 202 { return 0x00C6; }
-    if c == 203 { return 0x00D8; }
-    if c == 204 { return 0x221E; }
-    if c == 205 { return 0x00B1; }
-    if c == 206 { return 0x2264; }
-    if c == 207 { return 0x2265; }
-    if c == 208 { return 0x00A5; }
-    if c == 209 { return 0x00B5; }
-    if c == 241 { return 0x00AA; }
-    if c == 242 { return 0x00BA; }
-    if c == 245 { return 0x00AC; }
-    if c == 246 { return 0x221A; }
-    if c == 248 { return 0x0192; }
-    if c == 249 { return 0x2248; }
-    if c == 250 { return 0x2206; }
-    if c == 251 { return 0x00AB; }
-    if c == 252 { return 0x00BB; }
-    if c == 253 { return 0x2026; }
-    if c == 254 { return 0x00A0; }
-    return 32;
+    if c > 255 { return c as i64; }
+    return tbl[(c - 128) as usize] as i64;
 }
 
 fn pdf_doc(c: i32) -> i64 {
@@ -412,10 +285,7 @@ fn parse_cmap(data: &Vec<u8>, font: &mut Font, direct: bool) {
         let lim = if endp >= 0 { endp as usize } else { data.len() };
         if kind == 2 {
             let tok = next_hex_token(data, j, lim);
-            // ToUnicode CMaps use <0000> <FFFF> as a generic codespacerange
-            // regardless of the font's real byte width. Only CID/Type0 fonts
-            // may infer bpc from codespacerange; 1-byte Type1/TrueType fonts
-            // must keep bpc=1 so decode_font_bytes uses map1/multi1.
+            // Codespace width applies to CID/Type0 fonts only.
             if font.is_cid && tok.ok && tok.obj.sval.len() == 2 { font.bpc = tok.obj.sval.len() as i32; }
             j = lim;
         } else if kind == 0 {
@@ -463,12 +333,10 @@ fn parse_cmap(data: &Vec<u8>, font: &mut Font, direct: bool) {
                     }
                     j = k;
                 } else {
-                    let mut dst_str: Vec<u8> = Vec::new();
-                    if direct { dst_str = utf16be_to_utf8(&c.obj.sval); }
-                    if s <= 255 { set_map1(font, s, e, hex_to_i64(&c.obj.sval), dst_str); }
-                    let mut ds = Vec::new();
-                    if direct { ds = utf16be_to_utf8(&c.obj.sval); }
-                    font.cmap.push(cmap_item(s, e, hex_to_i64(&c.obj.sval), ds, true));
+
+                    let dst = hex_to_i64(&c.obj.sval);
+                    if s <= 255 { set_map1(font, s, e, dst, Vec::new()); }
+                    font.cmap.push(cmap_item(s, e, dst, Vec::new(), true));
                     j = c.next;
                 }
                 if a.obj.sval.len() == 2 { font.is_cid = true; }
