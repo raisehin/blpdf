@@ -34,8 +34,7 @@ with 2 warm-up runs followed by timed runs. Medians shown.
 | Tool | Runs | Median (ms) | Output |
 |---|---|---|---|
 | **BLPDF (BuildLang, parallel)** | 25 | **66.96** | 489,793 bytes |
-| BLPDF (`BUILD_PAR_THREADS=1`) | — | *pending* | — |
-| zpdf | — | *pending re-measurement* | — |
+| zpdf | 3 | **667.16** | 332,845 bytes |
 
 Repeated 25-run medians on the same machine: **66.90 ms**, **67.11 ms**, **66.96 ms**.
 
